@@ -81,7 +81,7 @@ func TestGatewayServesTLSAndProxiesRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &http.Server{Handler: &gateway{manager: manager, ca: ca, csrf: "test"}, TLSConfig: certConfig}
+	server := &http.Server{Handler: &gateway{manager: manager, ca: ca, csrf: "test", dashboardEnabled: true}, TLSConfig: certConfig}
 	go func() { _ = server.Serve(tls.NewListener(listener, certConfig)) }()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -114,5 +114,23 @@ func TestGatewayServesTLSAndProxiesRoute(t *testing.T) {
 	defer health.Body.Close()
 	if health.StatusCode != http.StatusOK {
 		t.Fatalf("health status = %d, want 200", health.StatusCode)
+	}
+}
+
+func TestCLIModeDoesNotServeDashboard(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := loadOrCreateCA(manager.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "https://localhttps.localhost/", nil)
+	request.Host = dashboardHost
+	response := httptest.NewRecorder()
+	(&gateway{manager: manager, ca: ca, csrf: "test", dashboardEnabled: false}).ServeHTTP(response, request)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("dashboard status = %d, want 404 in CLI mode", response.Code)
 	}
 }

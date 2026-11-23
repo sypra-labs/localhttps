@@ -299,14 +299,19 @@ func hostWithoutPort(host string) string {
 }
 
 type gateway struct {
-	manager *Manager
-	ca      *CA
-	csrf    string
+	manager          *Manager
+	ca               *CA
+	csrf             string
+	dashboardEnabled bool
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := hostWithoutPort(r.Host)
 	if host == dashboardHost {
+		if !g.dashboardEnabled {
+			http.NotFound(w, r)
+			return
+		}
 		g.dashboard(w, r)
 		return
 	}
@@ -464,11 +469,27 @@ func dataDirectory() (string, error) {
 	return filepath.Join(dir, "localhttps"), nil
 }
 
+func normalizeMode(mode string) (string, error) {
+	switch mode {
+	case "":
+		return "both", nil
+	case "cli", "ui":
+		return mode, nil
+	default:
+		return "", errors.New("mode must be cli or ui; omit --mode for both interfaces")
+	}
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	port := fs.Int("port", defaultPort, "local HTTPS port")
 	apiPort := fs.Int("control-port", controlPort, "loopback control API port")
+	mode := fs.String("mode", "", "explicit interface mode: cli or ui")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	runMode, err := normalizeMode(*mode)
+	if err != nil {
 		return err
 	}
 	dataDir, err := dataDirectory()
@@ -491,7 +512,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	g := &gateway{manager: m, ca: ca, csrf: csrf}
+	g := &gateway{manager: m, ca: ca, csrf: csrf, dashboardEnabled: runMode != "cli"}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) { return ca.certificateFor(info.ServerName) }}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -518,10 +539,16 @@ func runServe(args []string) error {
 	if err := start("tcp6", fmt.Sprintf("[::1]:%d", *port), g, tlsConfig); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: IPv6 listener unavailable: %v\n", err)
 	}
-	if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *apiPort), controlHandler(m, token), nil); err != nil {
-		return fmt.Errorf("listen on control port: %w", err)
+	if runMode != "ui" {
+		if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *apiPort), controlHandler(m, token), nil); err != nil {
+			return fmt.Errorf("listen on control port: %w", err)
+		}
 	}
-	fmt.Printf("%s is running. Dashboard: https://%s (data: %s)\n", productName, dashboardHost, dataDir)
+	if runMode == "cli" {
+		fmt.Printf("%s is running in CLI mode. Data: %s\n", productName, dataDir)
+	} else {
+		fmt.Printf("%s is running in %s mode. Dashboard: https://%s (data: %s)\n", productName, runMode, dashboardHost, dataDir)
+	}
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -636,13 +663,13 @@ func printUsage() {
 	fmt.Print(`LocalHTTPS - local HTTPS routes for localhost services
 
 Usage:
-  localhttps serve [--port 443] [--control-port 49543]
+  localhttps serve [--port 443] [--mode cli|ui] [--control-port 49543]
   localhttps expose <name> --to http://127.0.0.1:8081
   localhttps list
   localhttps remove <name>
   localhttps trust-guide
 
-The dashboard is available at https://localhttps.localhost after starting the server.
+The dashboard is available at https://localhttps.localhost in ui or both mode.
 `)
 }
 

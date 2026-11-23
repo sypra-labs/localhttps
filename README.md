@@ -12,24 +12,50 @@ https://test.localhost  ->  LocalHTTPS (loopback only)  ->  http://127.0.0.1:808
 
 `*.localhost` is a standard loopback namespace, so browsers resolve it to the machine running the browser. LocalHTTPS only accepts loopback upstreams (`localhost`, `127.0.0.1`, or `::1`).
 
-## Installation
-
-### Build from source
+## Install from GitHub
 
 Prerequisite: Go 1.24 or newer.
 
+Install the current default branch directly from GitHub:
+
 ```sh
-git clone <your-fork-or-release-url> localhttps
+go install github.com/sypra-labs/localhttps/cmd/localhttps@latest
+```
+
+Ensure Go's bin directory is on your `PATH`, then verify the install:
+
+```sh
+localhttps help
+```
+
+Alternatively, clone and build the repository:
+
+```sh
+git clone git@github.com:sypra-labs/localhttps.git
 cd localhttps
 go build -o localhttps ./cmd/localhttps
 ```
 
 On Windows, use `localhttps.exe` in the commands below.
 
+No package installer, system service, or external proxy is required. The same Go source and binary support Windows, macOS, and Linux.
+
+## Choose an interface mode
+
+Start the gateway in the mode that suits the installation environment:
+
+| Mode | Command | Use case |
+|---|---|---|
+| Both (default) | `localhttps serve` | Local development with CLI and browser dashboard. |
+| CLI only | `localhttps serve --mode cli` | Terminals, headless systems, or teams that manage routes with scripts. |
+| UI only | `localhttps serve --mode ui` | Developers who only want the browser dashboard. |
+
+CLI-only mode does not expose the dashboard. UI-only mode does not start the local control API, so route changes are made through the dashboard. Both mode enables all interfaces.
+
 ### Start the gateway
 
 ```sh
-./localhttps serve
+localhttps serve
 ```
 
 The default URL is `https://localhttps.localhost`. The default HTTPS port is `443`.
@@ -37,7 +63,7 @@ The default URL is `https://localhttps.localhost`. The default HTTPS port is `44
 On macOS and Linux, binding port 443 normally needs elevated installation or a privileged helper. For a no-admin development session, run:
 
 ```sh
-./localhttps serve --port 8443
+localhttps serve --port 8443
 ```
 
 Then use URLs with `:8443`, for example `https://test.localhost:8443`.
@@ -47,7 +73,7 @@ Then use URLs with `:8443`, for example `https://test.localhost:8443`.
 On first start, LocalHTTPS creates a root certificate at its per-user configuration directory:
 
 ```sh
-./localhttps trust-guide
+localhttps trust-guide
 ```
 
 The command prints the exact certificate path and platform-specific setup directions. Trust this root certificate only on development machines you control. It is generated locally, and its private key never leaves the machine.
@@ -67,17 +93,17 @@ Restart the browser after adding trust. Open `https://localhttps.localhost/healt
 Start your application on a loopback address, then create its HTTPS route:
 
 ```sh
-./localhttps expose test --to http://127.0.0.1:8081
+localhttps expose test --to http://127.0.0.1:8081
 ```
 
 Open `https://test.localhost` in a browser. With the no-admin `--port 8443` option, open `https://test.localhost:8443` instead.
 
-The same actions are available from the basic dashboard at `https://localhttps.localhost`.
+The same actions are available from the basic dashboard at `https://localhttps.localhost` when running in UI or both mode.
 
 ## CLI
 
 ```text
-localhttps serve [--port 443] [--control-port 49543]
+localhttps serve [--port 443] [--mode cli|ui] [--control-port 49543]
 localhttps expose <name> --to http://127.0.0.1:8081
 localhttps list
 localhttps remove <name>
@@ -119,4 +145,4 @@ Start the gateway with `localhttps serve`, verify certificate trust, then visit 
 
 ## Project status
 
-This is an initial local-development implementation. Planned packaging work includes signed installers and platform-native background-service integration for Windows, macOS, and Linux.
+This is an initial local-development implementation. Install it from GitHub with Go, run it in the interface mode that fits the environment, and start it manually or through your preferred OS-specific process manager.
