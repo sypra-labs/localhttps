@@ -1,0 +1,122 @@
+# LocalHTTPS
+
+LocalHTTPS gives local web services trusted, named HTTPS endpoints such as `https://test.localhost`.
+
+It is a single Go binary: it contains a localhost-only reverse proxy, a small browser dashboard, a CLI, and a private local certificate authority. It has no runtime dependencies, does not modify DNS or the hosts file, and does not expose applications to a network.
+
+## What it does
+
+```text
+https://test.localhost  ->  LocalHTTPS (loopback only)  ->  http://127.0.0.1:8081
+```
+
+`*.localhost` is a standard loopback namespace, so browsers resolve it to the machine running the browser. LocalHTTPS only accepts loopback upstreams (`localhost`, `127.0.0.1`, or `::1`).
+
+## Installation
+
+### Build from source
+
+Prerequisite: Go 1.24 or newer.
+
+```sh
+git clone <your-fork-or-release-url> localhttps
+cd localhttps
+go build -o localhttps ./cmd/localhttps
+```
+
+On Windows, use `localhttps.exe` in the commands below.
+
+### Start the gateway
+
+```sh
+./localhttps serve
+```
+
+The default URL is `https://localhttps.localhost`. The default HTTPS port is `443`.
+
+On macOS and Linux, binding port 443 normally needs elevated installation or a privileged helper. For a no-admin development session, run:
+
+```sh
+./localhttps serve --port 8443
+```
+
+Then use URLs with `:8443`, for example `https://test.localhost:8443`.
+
+## Certificate setup
+
+On first start, LocalHTTPS creates a root certificate at its per-user configuration directory:
+
+```sh
+./localhttps trust-guide
+```
+
+The command prints the exact certificate path and platform-specific setup directions. Trust this root certificate only on development machines you control. It is generated locally, and its private key never leaves the machine.
+
+Quick guide:
+
+- **Windows:** open the root certificate, choose **Install Certificate** → **Current User** → **Trusted Root Certification Authorities**.
+- **macOS:** import it into the **login** keychain with Keychain Access and set it to **Always Trust**.
+- **Debian/Ubuntu:** copy it to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`.
+- **Fedora/RHEL:** copy it to `/etc/pki/ca-trust/source/anchors/` and run `sudo update-ca-trust`.
+- **Firefox:** may use its own certificate store; import it under Settings → Privacy & Security → Certificates → Authorities.
+
+Restart the browser after adding trust. Open `https://localhttps.localhost/healthz` to verify the installation.
+
+## Add a route
+
+Start your application on a loopback address, then create its HTTPS route:
+
+```sh
+./localhttps expose test --to http://127.0.0.1:8081
+```
+
+Open `https://test.localhost` in a browser. With the no-admin `--port 8443` option, open `https://test.localhost:8443` instead.
+
+The same actions are available from the basic dashboard at `https://localhttps.localhost`.
+
+## CLI
+
+```text
+localhttps serve [--port 443] [--control-port 49543]
+localhttps expose <name> --to http://127.0.0.1:8081
+localhttps list
+localhttps remove <name>
+localhttps trust-guide
+```
+
+Route names must be lowercase DNS labels, such as `test`, `api`, or `my-app`. `localhttps` is reserved for the dashboard.
+
+## Security boundaries
+
+- The HTTPS listener binds only to `127.0.0.1` and `::1`.
+- The control API binds only to `127.0.0.1` and requires a locally stored bearer token.
+- Upstreams must be loopback URLs; LAN and public addresses are rejected.
+- The local CA has a unique root per installation. Leaf certificates last 30 days and renew automatically.
+- This is a development tool, not an internet-facing reverse proxy.
+
+## Troubleshooting
+
+### The browser reports an untrusted certificate
+
+Run `localhttps trust-guide`, import the displayed root certificate into the appropriate trust store, then restart the browser. Firefox can require its own import.
+
+### Port 443 is already in use or permission is denied
+
+Run `localhttps serve --port 8443` and include `:8443` in the URL. For a permanent port-443 installation, stop the conflicting local web server and install a platform service/privileged helper.
+
+### A route returns “Upstream unavailable”
+
+Verify that the app is running and listening on the exact loopback URL in the route. For example:
+
+```sh
+curl http://127.0.0.1:8081
+./localhttps list
+```
+
+### The dashboard will not load
+
+Start the gateway with `localhttps serve`, verify certificate trust, then visit `https://localhttps.localhost`. If running on a custom HTTPS port, include that port in the URL.
+
+## Project status
+
+This is an initial local-development implementation. Planned packaging work includes signed installers and platform-native background-service integration for Windows, macOS, and Linux.
