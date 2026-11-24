@@ -1,0 +1,34 @@
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		return
+	}
+	var err error
+	switch os.Args[1] {
+	case "serve":
+		err = runServe(os.Args[2:])
+	case "expose":
+		err = cliExpose(os.Args[2:])
+	case "list":
+		err = cliList()
+	case "remove":
+		err = cliRemove(os.Args[2:])
+	case "trust-guide":
+		err = printGuide()
+	case "help", "--help", "-h":
+		printUsage()
+	default:
+		err = fmt.Errorf("unknown command %q", os.Args[1])
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}

@@ -1,0 +1,117 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func normalizeMode(mode string) (string, error) {
+	switch mode {
+	case "":
+		return "both", nil
+	case "cli", "ui":
+		return mode, nil
+	default:
+		return "", errors.New("mode must be cli or ui; omit --mode for both interfaces")
+	}
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	port := fs.Int("port", defaultPort, "local HTTPS port")
+	httpPort := fs.Int("http-port", 80, "loopback HTTP redirect port; set to 0 to disable")
+	apiPort := fs.Int("control-port", controlPort, "loopback control API port")
+	mode := fs.String("mode", "", "explicit interface mode: cli or ui")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	runMode, err := normalizeMode(*mode)
+	if err != nil {
+		return err
+	}
+	if *httpPort < 0 || *httpPort > 65535 {
+		return errors.New("http-port must be between 0 and 65535")
+	}
+	dataDir, err := dataDirectory()
+	if err != nil {
+		return err
+	}
+	manager, err := newManager(dataDir)
+	if err != nil {
+		return err
+	}
+	ca, err := loadOrCreateCA(dataDir)
+	if err != nil {
+		return err
+	}
+	token, err := ensureToken(dataDir)
+	if err != nil {
+		return err
+	}
+	csrf, err := randomToken()
+	if err != nil {
+		return err
+	}
+	gateway := &gateway{manager: manager, ca: ca, csrf: csrf, dashboardEnabled: runMode != "cli"}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) { return ca.certificateFor(info.ServerName) }}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	servers := make([]*http.Server, 0, 5)
+	start := func(network, address string, handler http.Handler, config *tls.Config) error {
+		ln, err := net.Listen(network, address)
+		if err != nil {
+			return err
+		}
+		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, TLSConfig: config}
+		servers = append(servers, srv)
+		go func() {
+			if config != nil {
+				_ = srv.Serve(tls.NewListener(ln, config))
+				return
+			}
+			_ = srv.Serve(ln)
+		}()
+		return nil
+	}
+	if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *port), gateway, tlsConfig); err != nil {
+		return fmt.Errorf("listen on HTTPS port %d: %w", *port, err)
+	}
+	if err := start("tcp6", fmt.Sprintf("[::1]:%d", *port), gateway, tlsConfig); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: IPv6 listener unavailable: %v\n", err)
+	}
+	if *httpPort != 0 {
+		redirect := httpsRedirectHandler(*port)
+		if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *httpPort), redirect, nil); err != nil {
+			return fmt.Errorf("listen on HTTP redirect port %d: %w", *httpPort, err)
+		}
+		if err := start("tcp6", fmt.Sprintf("[::1]:%d", *httpPort), redirect, nil); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: IPv6 HTTP redirect listener unavailable: %v\n", err)
+		}
+	}
+	if runMode != "ui" {
+		if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *apiPort), controlHandler(manager, token), nil); err != nil {
+			return fmt.Errorf("listen on control port: %w", err)
+		}
+	}
+	if runMode == "cli" {
+		fmt.Printf("%s is running in CLI mode. Data: %s\n", productName, dataDir)
+	} else {
+		fmt.Printf("%s is running in %s mode. Dashboard: https://%s (data: %s)\n", productName, runMode, dashboardHost, dataDir)
+	}
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, srv := range servers {
+		_ = srv.Shutdown(shutdownCtx)
+	}
+	return nil
+}

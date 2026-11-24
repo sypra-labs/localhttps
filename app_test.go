@@ -134,3 +134,28 @@ func TestCLIModeDoesNotServeDashboard(t *testing.T) {
 		t.Fatalf("dashboard status = %d, want 404 in CLI mode", response.Code)
 	}
 }
+
+func TestHTTPRedirectsToHTTPS(t *testing.T) {
+	handler := httpsRedirectHandler(443)
+	request := httptest.NewRequest(http.MethodGet, "http://app.localhost/projects?sort=name", nil)
+	request.Host = "app.localhost"
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusPermanentRedirect {
+		t.Fatalf("status = %d, want 308", response.Code)
+	}
+	if got, want := response.Header().Get("Location"), "https://app.localhost/projects?sort=name"; got != want {
+		t.Fatalf("redirect = %q, want %q", got, want)
+	}
+}
+
+func TestHTTPRedirectIncludesCustomHTTPSPort(t *testing.T) {
+	handler := httpsRedirectHandler(8443)
+	request := httptest.NewRequest(http.MethodGet, "http://app.localhost/", nil)
+	request.Host = "app.localhost"
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if got, want := response.Header().Get("Location"), "https://app.localhost:8443/"; got != want {
+		t.Fatalf("redirect = %q, want %q", got, want)
+	}
+}

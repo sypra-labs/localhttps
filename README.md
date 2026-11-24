@@ -4,13 +4,26 @@ LocalHTTPS gives local web services trusted, named HTTPS endpoints such as `http
 
 It is a single Go binary: it contains a localhost-only reverse proxy, a small browser dashboard, a CLI, and a private local certificate authority. It has no runtime dependencies, does not modify DNS or the hosts file, and does not expose applications to a network.
 
+## Project layout
+
+- `main.go` — command dispatch only.
+- `cli.go` — command-line commands and local client requests.
+- `server.go` — listener lifecycle and runtime modes.
+- `routes.go` — persistent route registry and upstream validation.
+- `proxy.go` — host routing, reverse proxying, and HTTP-to-HTTPS redirects.
+- `ca.go` — local CA and leaf-certificate lifecycle.
+- `control.go` — authenticated loopback control API.
+- `dashboard.go` — browser dashboard handlers and markup.
+
 ## What it does
 
 ```text
-https://test.localhost  ->  LocalHTTPS (loopback only)  ->  http://127.0.0.1:8081
+app.localhost  ->  HTTP 308 redirect  ->  https://app.localhost  ->  LocalHTTPS  ->  http://127.0.0.1:8081
 ```
 
 `*.localhost` is a standard loopback namespace, so browsers resolve it to the machine running the browser. LocalHTTPS only accepts loopback upstreams (`localhost`, `127.0.0.1`, or `::1`).
+
+By default, LocalHTTPS binds loopback port 80 and permanently redirects `*.localhost` HTTP requests to HTTPS on port 443. After a route is configured, typing `app.localhost` in a browser reliably opens `https://app.localhost` without relying on browser HTTPS-first settings.
 
 ## Install from GitHub
 
@@ -19,7 +32,7 @@ Prerequisite: Go 1.24 or newer.
 Install the current default branch directly from GitHub:
 
 ```sh
-go install github.com/sypra-labs/localhttps/cmd/localhttps@latest
+go install github.com/sypra-labs/localhttps@latest
 ```
 
 Ensure Go's bin directory is on your `PATH`, then verify the install:
@@ -33,7 +46,7 @@ Alternatively, clone and build the repository:
 ```sh
 git clone git@github.com:sypra-labs/localhttps.git
 cd localhttps
-go build -o localhttps ./cmd/localhttps
+go build -o localhttps .
 ```
 
 On Windows, use `localhttps.exe` in the commands below.
@@ -60,10 +73,10 @@ localhttps serve
 
 The default URL is `https://localhttps.localhost`. The default HTTPS port is `443`.
 
-On macOS and Linux, binding port 443 normally needs elevated installation or a privileged helper. For a no-admin development session, run:
+On macOS and Linux, binding ports 80 and 443 normally needs elevated installation or a privileged helper. For a no-admin development session, run:
 
 ```sh
-localhttps serve --port 8443
+localhttps serve --port 8443 --http-port 0
 ```
 
 Then use URLs with `:8443`, for example `https://test.localhost:8443`.
@@ -103,7 +116,7 @@ The same actions are available from the basic dashboard at `https://localhttps.l
 ## CLI
 
 ```text
-localhttps serve [--port 443] [--mode cli|ui] [--control-port 49543]
+localhttps serve [--port 443] [--http-port 80] [--mode cli|ui] [--control-port 49543]
 localhttps expose <name> --to http://127.0.0.1:8081
 localhttps list
 localhttps remove <name>
@@ -126,9 +139,9 @@ Route names must be lowercase DNS labels, such as `test`, `api`, or `my-app`. `l
 
 Run `localhttps trust-guide`, import the displayed root certificate into the appropriate trust store, then restart the browser. Firefox can require its own import.
 
-### Port 443 is already in use or permission is denied
+### Port 80 or 443 is already in use or permission is denied
 
-Run `localhttps serve --port 8443` and include `:8443` in the URL. For a permanent port-443 installation, stop the conflicting local web server and install a platform service/privileged helper.
+Run `localhttps serve --port 8443 --http-port 0` and include `:8443` in the URL. A portless `app.localhost` URL requires loopback ports 80 and 443. For a permanent standard-port installation, stop the conflicting local web server and install a platform service/privileged helper.
 
 ### A route returns “Upstream unavailable”
 
