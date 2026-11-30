@@ -102,13 +102,15 @@ func runDaemon(args []string) error {
 			return err
 		}
 	}
-	health := newDaemonHealth()
-	gateway := &gateway{manager: manager, ca: ca, csrf: csrf, dashboardEnabled: interfaceMode != "cli" && interfaceMode != "system", health: health}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) { return ca.certificateFor(info.ServerName) }}
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, stop := context.WithCancel(signalCtx)
 	defer stop()
+	health := newDaemonHealth()
+	gateway := &gateway{manager: manager, ca: ca, csrf: csrf, stop: stop, dashboardEnabled: interfaceMode != "cli" && interfaceMode != "system", health: health}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return gateway.certificateFor(info.ServerName)
+	}}
 	go manager.watchServiceLeases(ctx)
 	go gateway.proxyManager().watch(ctx)
 	servers := make([]*http.Server, 0, 5)

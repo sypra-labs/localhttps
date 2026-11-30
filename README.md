@@ -109,7 +109,7 @@ https://localhttps.localhost/readyz
 
 ## Personal mode routes
 
-Personal mode is the default. It provides the dashboard at `https://localhttps.localhost`, the CLI, and persistent manual routes.
+Personal mode is the default. It provides the dashboard at `https://localhttps.localhost`, the CLI, and persistent manual routes. Once the daemon is running, the dashboard and CLI both manage manual routes, TCP leases, delegates, diagnostics, issuer renewal, root rotation, CA removal, and daemon shutdown.
 
 Start an application on a loopback address, then create a route:
 
@@ -159,6 +159,8 @@ localhttps start --mode ui             # dashboard; CLI route-management endpoin
 ```
 
 `status` and `stop` remain available in personal CLI and UI modes. UI mode does not accept CLI route-management operations such as `expose` or `remove`.
+
+The dashboard has forms for route creation/removal, TCP lease announcements, delegate creation/revocation, certificate diagnostics, trust installation, issuer renewal, root rotation, CA removal, and daemon shutdown. Root rotation requires typing `ROTATE`; CA removal requires typing `REMOVE` and stops the daemon after removing CA files. A dashboard cannot initialize or start a daemon that is not running, so use the CLI for `cert init` and `start`.
 
 ## Unix sockets on macOS and Linux
 
@@ -241,7 +243,21 @@ Each user registers a Unix socket that they own:
 localhttps system-register api --socket /run/user/1000/api.sock
 ```
 
-The resulting route is user-qualified, for example `https://u1000--api.localhost`. The gateway verifies socket ownership when registering and before forwarding. It also verifies the connected Unix peer UID before opening a new upstream connection.
+The resulting route is username-qualified, for example `https://alice--api.localhost`. The gateway verifies socket ownership when registering and before forwarding. It also verifies the connected Unix peer UID before opening a new upstream connection.
+
+The Linux account name must already be a lowercase DNS label (letters, digits, and internal hyphens) because it becomes part of the hostname.
+
+For a user-owned local router, delegate the entire username namespace once:
+
+```sh
+localhttps system-delegate --socket /run/user/1000/localhttps-router.sock
+```
+
+After delegation, `https://alice--api.localhost` and any other valid `alice--NAME.localhost` hostname are forwarded to that socket. LocalHTTPS rewrites the upstream `Host` header to `NAME.localhost`, so the user-owned router receives the ordinary service hostname. Revoke the namespace with:
+
+```sh
+localhttps system-delegate --remove
+```
 
 The system root certificate is published at `/etc/localhttps/root-ca.crt`. Each desktop user must trust it:
 
@@ -267,6 +283,48 @@ sudo localhttps cert diagnose --system
 
 The command exits nonzero when it finds an invalid chain, mismatched key, unsafe key permissions (on Unix), or expired certificate.
 
+### Explicit CA management
+
+Automatic renewal is suitable for normal development use. Operators can also manage the persisted CA state explicitly. Stop the matching daemon first; CA-changing commands refuse to run while its daemon lock exists.
+
+Initialize a CA before starting a daemon, then install its root in the platform trust store:
+
+```sh
+localhttps cert init
+localhttps cert install
+localhttps start
+```
+
+`cert init` refuses to replace an existing root. `cert install` trusts an existing root without creating one. The older `localhttps trust` command remains available and creates a personal CA if it is missing before installing trust.
+
+```sh
+localhttps stop
+localhttps cert renew-issuer
+localhttps start
+```
+
+`renew-issuer` creates a new constrained intermediate beneath the existing root. Existing host certificates are replaced lazily when requested after the daemon restarts. Browsers continue to trust the same root.
+
+Root replacement changes the trust anchor and therefore requires an explicit confirmation:
+
+```sh
+localhttps stop
+localhttps cert rotate-root --confirm
+localhttps start
+localhttps trust
+```
+
+The prior root certificate and key are retained beside the new files with a `.replaced-TIMESTAMP` suffix. Derived issuer and leaf certificates in the root scope are removed and recreated under the replacement root. For Linux system mode, stop the system daemon, run the command as root with `--system`, start the daemon again, then run `localhttps trust --system` for each desktop user.
+
+To remove the generated LocalHTTPS CA files and all derived certificates, stop the daemon and confirm the removal:
+
+```sh
+localhttps stop
+localhttps cert remove --confirm
+```
+
+Removal does not delete the old certificate from operating-system or browser trust stores. Remove that trust record manually if it is no longer wanted. On Linux system mode, use `sudo localhttps cert remove --system --confirm`; it also removes `/etc/localhttps/root-ca.crt`.
+
 ## Reliability behavior
 
 - Personal configuration writes use an atomic primary file and retain a `.bak` copy.
@@ -291,8 +349,9 @@ localhttps socket-dir
 localhttps delegate create|list|revoke [NAME]
 localhttps trust [--system]
 localhttps trust-guide
-localhttps cert diagnose [--system]
+localhttps cert <init|install|diagnose|status|renew-issuer|rotate-root|remove> [--system] [--confirm]
 localhttps system-register NAME --socket ABSOLUTE_SOCKET_PATH
+localhttps system-delegate --socket ABSOLUTE_SOCKET_PATH | --remove
 ```
 
 `system-register` and `trust --system` are Linux system-mode commands. `socket-dir` and `http+unix` upstreams require macOS or Linux.

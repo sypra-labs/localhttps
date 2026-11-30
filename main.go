@@ -34,6 +34,8 @@ func main() {
 		err = cliSocketDir(os.Args[2:])
 	case "system-register":
 		err = cliSystemRegister(os.Args[2:])
+	case "system-delegate":
+		err = cliSystemDelegate(os.Args[2:])
 	case "trust-guide":
 		err = printGuide()
 	case "trust":

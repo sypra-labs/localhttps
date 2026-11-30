@@ -321,6 +321,58 @@ func cliSystemRegister(args []string) error {
 	return nil
 }
 
+func cliSystemDelegate(args []string) error {
+	fs := flag.NewFlagSet("system-delegate", flag.ContinueOnError)
+	socketPath := fs.String("socket", "", "absolute Unix-domain socket path")
+	remove := fs.Bool("remove", false, "revoke this user's delegated hostname namespace")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || (*remove && *socketPath != "") || (!*remove && *socketPath == "") {
+		return errors.New("usage: localhttps system-delegate --socket /absolute/path.sock | --remove")
+	}
+	client, ok := systemControlClient()
+	if !ok {
+		return errors.New("system control socket is unavailable; start a Linux system-mode daemon")
+	}
+	method := http.MethodPost
+	var body io.Reader
+	if *remove {
+		method = http.MethodDelete
+	} else {
+		payload, _ := json.Marshal(map[string]string{"socketPath": *socketPath})
+		body = strings.NewReader(string(payload))
+	}
+	req, err := http.NewRequest(method, "http://localhttps/v1/system/namespace", body)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if *remove && resp.StatusCode == http.StatusNoContent {
+		fmt.Println("System hostname namespace revoked.")
+		return nil
+	}
+	if !*remove && resp.StatusCode == http.StatusCreated {
+		var result struct {
+			Pattern string `json:"pattern"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			return err
+		}
+		fmt.Println("Delegated https://" + result.Pattern)
+		return nil
+	}
+	message, _ := io.ReadAll(resp.Body)
+	return errors.New(strings.TrimSpace(string(message)))
+}
+
 func printGuide() error {
 	dir, err := dataDirectory()
 	if err != nil {
@@ -361,16 +413,18 @@ func cliTrust(args []string) error {
 }
 
 func cliCertificate(args []string) error {
-	if len(args) == 0 || args[0] != "diagnose" {
-		return errors.New("usage: localhttps cert diagnose [--system]")
+	if len(args) == 0 {
+		return errors.New("usage: localhttps cert <init|install|diagnose|status|renew-issuer|rotate-root|remove> [options]")
 	}
+	action := args[0]
 	fs := flag.NewFlagSet("cert", flag.ContinueOnError)
 	system := fs.Bool("system", false, "inspect the Linux system-mode CA")
+	confirm := fs.Bool("confirm", false, "confirm an explicit root CA replacement")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: localhttps cert diagnose [--system]")
+		return errors.New("usage: localhttps cert <init|install|diagnose|status|renew-issuer|rotate-root|remove> [options]")
 	}
 	dataDir, err := dataDirectory()
 	if *system {
@@ -379,12 +433,105 @@ func cliCertificate(args []string) error {
 	if err != nil {
 		return err
 	}
-	diagnostics, err := diagnoseCA(dataDir)
-	if err != nil {
-		return err
+	switch action {
+	case "diagnose", "status":
+		diagnostics, err := diagnoseCA(dataDir)
+		if err != nil {
+			return err
+		}
+		fmt.Println(formatCADiagnostics(diagnostics))
+		return certificateDiagnosticsError(diagnostics)
+	case "init":
+		if err := requireCADaemonStopped(dataDir); err != nil {
+			return err
+		}
+		if _, err := initializeCA(dataDir); err != nil {
+			return err
+		}
+		if *system {
+			if err := publishSystemRootCertificate(dataDir); err != nil {
+				return err
+			}
+		}
+		fmt.Println("CA initialized. Start the daemon, then install trust with 'localhttps cert install'.")
+		return nil
+	case "install":
+		if *system {
+			if err := trustSystemRoot(); err != nil {
+				return err
+			}
+		} else {
+			certificate := filepath.Join(rootCADirectory(dataDir), "root-ca.crt")
+			if _, err := os.Stat(certificate); err != nil {
+				return fmt.Errorf("LocalHTTPS root certificate is unavailable; run 'localhttps cert init' first: %w", err)
+			}
+			if err := trustCertificate(certificate); err != nil {
+				return err
+			}
+		}
+		fmt.Println("LocalHTTPS root certificate is trusted by the operating system. Restart open browsers.")
+		return nil
+	case "renew-issuer":
+		if err := requireCADaemonStopped(dataDir); err != nil {
+			return err
+		}
+		ca, err := loadOrCreateCA(dataDir)
+		if err != nil {
+			return err
+		}
+		if err := ca.renewIssuer(); err != nil {
+			return err
+		}
+		if *system {
+			if err := publishSystemRootCertificate(dataDir); err != nil {
+				return err
+			}
+		}
+		fmt.Println("Namespace issuer renewed. Start the daemon; existing host certificates will be replaced when used.")
+		return nil
+	case "rotate-root":
+		if !*confirm {
+			return errors.New("root rotation replaces the trust anchor; rerun with --confirm, then trust the new root")
+		}
+		if err := requireCADaemonStopped(dataDir); err != nil {
+			return err
+		}
+		if _, err := rotateRootCA(dataDir); err != nil {
+			return err
+		}
+		if *system {
+			if err := publishSystemRootCertificate(dataDir); err != nil {
+				return err
+			}
+		}
+		if *system {
+			fmt.Println("Root CA rotated. Start the system daemon, then run 'localhttps trust --system' before using HTTPS routes.")
+		} else {
+			fmt.Println("Root CA rotated. Start the daemon, then run 'localhttps trust' before using HTTPS routes.")
+		}
+		return nil
+	case "remove":
+		if !*confirm {
+			return errors.New("CA removal deletes LocalHTTPS root and derived certificates; rerun with --confirm")
+		}
+		if err := requireCADaemonStopped(dataDir); err != nil {
+			return err
+		}
+		if err := removeCA(dataDir); err != nil {
+			return err
+		}
+		if *system {
+			if certificate, ok := systemRootCertificatePath(); ok {
+				if err := os.Remove(certificate); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+		}
+		fmt.Println("LocalHTTPS CA files removed. Remove the old certificate from browser or OS trust stores manually if desired.")
+		return nil
+	default:
+		return errors.New("usage: localhttps cert <init|install|diagnose|status|renew-issuer|rotate-root|remove> [options]")
 	}
-	fmt.Println(formatCADiagnostics(diagnostics))
-	return certificateDiagnosticsError(diagnostics)
 }
 
 func printUsage() {
@@ -403,8 +550,9 @@ Usage:
   localhttps remove <name>
   localhttps socket-dir
   localhttps system-register <name> --socket /absolute/path.sock
+  localhttps system-delegate --socket /absolute/path.sock | --remove
   localhttps trust [--system]
-  localhttps cert diagnose [--system]
+  localhttps cert <init|install|diagnose|status|renew-issuer|rotate-root|remove> [--system] [--confirm]
   localhttps trust-guide
 
 The dashboard is available at https://localhttps.localhost in ui or personal mode.

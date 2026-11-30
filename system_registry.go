@@ -17,16 +17,35 @@ type systemService struct {
 	SocketPath string `json:"socketPath"`
 }
 
+type systemNamespace struct {
+	UID        uint32 `json:"uid"`
+	Username   string `json:"username"`
+	SocketPath string `json:"socketPath"`
+}
+
 type systemServiceRegistry struct {
-	mu       sync.RWMutex
-	services map[string]systemService
+	mu         sync.RWMutex
+	services   map[string]systemService
+	namespaces map[string]systemNamespace
 }
 
 func newSystemServiceRegistry() *systemServiceRegistry {
-	return &systemServiceRegistry{services: map[string]systemService{}}
+	return &systemServiceRegistry{services: map[string]systemService{}, namespaces: map[string]systemNamespace{}}
 }
 
 func systemRouteName(uid uint32, name string) (string, error) {
+	username, err := systemUsername(uid)
+	if err != nil {
+		return "", err
+	}
+	return systemRouteNameForUsername(username, name)
+}
+
+func systemRouteNameForUsername(username, name string) (string, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	if !validName(username) {
+		return "", errors.New("system username cannot be represented as a hostname label")
+	}
 	name = strings.TrimSpace(name)
 	if name != strings.ToLower(name) {
 		return "", errors.New("service name must be a lowercase DNS label")
@@ -34,7 +53,7 @@ func systemRouteName(uid uint32, name string) (string, error) {
 	if !validName(name) {
 		return "", errors.New("service name must be a lowercase DNS label")
 	}
-	qualified := fmt.Sprintf("u%d--%s", uid, name)
+	qualified := fmt.Sprintf("%s--%s", username, name)
 	if !validName(qualified) {
 		return "", errors.New("qualified system route name is too long")
 	}
@@ -59,6 +78,59 @@ func (r *systemServiceRegistry) register(uid uint32, name, socketPath string) (s
 	return service, routeName + ".localhost", nil
 }
 
+// delegateNamespace maps every <username>--<service>.localhost hostname to a
+// single user-owned socket. The upstream receives <service>.localhost as Host.
+func (r *systemServiceRegistry) delegateNamespace(uid uint32, socketPath string) (systemNamespace, string, error) {
+	username, err := systemUsername(uid)
+	if err != nil {
+		return systemNamespace{}, "", err
+	}
+	if !filepath.IsAbs(socketPath) {
+		return systemNamespace{}, "", errors.New("system namespace socket path must be absolute")
+	}
+	if err := verifySocketOwner(socketPath, uid); err != nil {
+		return systemNamespace{}, "", err
+	}
+	namespace := systemNamespace{UID: uid, Username: username, SocketPath: socketPath}
+	r.mu.Lock()
+	if current, exists := r.namespaces[username]; exists && current.UID != uid {
+		r.mu.Unlock()
+		return systemNamespace{}, "", errors.New("username namespace is already delegated to another user")
+	}
+	r.namespaces[username] = namespace
+	r.mu.Unlock()
+	return namespace, username + "--*.localhost", nil
+}
+
+func (r *systemServiceRegistry) removeNamespace(uid uint32) error {
+	username, err := systemUsername(uid)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	namespace, ok := r.namespaces[username]
+	if !ok || namespace.UID != uid {
+		return errors.New("system namespace is not delegated")
+	}
+	delete(r.namespaces, username)
+	return nil
+}
+
+func (r *systemServiceRegistry) namespaceForUser(uid uint32) (systemNamespace, bool) {
+	username, err := systemUsername(uid)
+	if err != nil {
+		return systemNamespace{}, false
+	}
+	r.mu.RLock()
+	namespace, ok := r.namespaces[username]
+	r.mu.RUnlock()
+	if !ok || namespace.UID != uid || verifySocketOwner(namespace.SocketPath, uid) != nil {
+		return systemNamespace{}, false
+	}
+	return namespace, true
+}
+
 func (r *systemServiceRegistry) remove(uid uint32, name string) error {
 	routeName, err := systemRouteName(uid, name)
 	if err != nil {
@@ -76,13 +148,30 @@ func (r *systemServiceRegistry) remove(uid uint32, name string) error {
 func (r *systemServiceRegistry) Lookup(name string) (Route, bool) {
 	r.mu.RLock()
 	service, ok := r.services[name]
-	r.mu.RUnlock()
-	if !ok || verifySocketOwner(service.SocketPath, service.UID) != nil {
-		return Route{}, false
+	namespaces := make([]systemNamespace, 0, len(r.namespaces))
+	for _, namespace := range r.namespaces {
+		namespaces = append(namespaces, namespace)
 	}
-	upstream := (&url.URL{Scheme: "http+unix", Path: service.SocketPath}).String()
-	uid := service.UID
-	return Route{Name: service.Name, Upstream: upstream, Discovered: true, SocketUID: &uid}, true
+	r.mu.RUnlock()
+	if ok && verifySocketOwner(service.SocketPath, service.UID) == nil {
+		upstream := (&url.URL{Scheme: "http+unix", Path: service.SocketPath}).String()
+		uid := service.UID
+		return Route{Name: service.Name, Upstream: upstream, Discovered: true, SocketUID: &uid}, true
+	}
+	for _, namespace := range namespaces {
+		prefix := namespace.Username + "--"
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		serviceName := strings.TrimPrefix(name, prefix)
+		if !validName(serviceName) || verifySocketOwner(namespace.SocketPath, namespace.UID) != nil {
+			return Route{}, false
+		}
+		upstream := (&url.URL{Scheme: "http+unix", Path: namespace.SocketPath}).String()
+		uid := namespace.UID
+		return Route{Name: name, Upstream: upstream, Discovered: true, SocketUID: &uid, HostRewrite: serviceName + ".localhost"}, true
+	}
+	return Route{}, false
 }
 
 func (r *systemServiceRegistry) List() []Route {

@@ -151,10 +151,19 @@ func (ca *CA) loadOrCreateIssuer() error {
 			ca.issuerCert, ca.issuerKey = cert, key
 			return nil
 		}
+		return ca.renewIssuer()
 	}
 	if !errors.Is(certErr, os.ErrNotExist) || !errors.Is(keyErr, os.ErrNotExist) {
 		return errors.New("namespace issuer certificate and key must both exist or both be absent")
 	}
+	return ca.renewIssuer()
+}
+
+// renewIssuer creates a fresh constrained intermediate under the existing
+// root. Existing leaf certificates are lazily replaced on their next use.
+func (ca *CA) renewIssuer() error {
+	certPath := filepath.Join(ca.dir, "issuer-ca.crt")
+	keyPath := filepath.Join(ca.dir, "issuer-ca.key")
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err

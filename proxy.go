@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -47,11 +49,40 @@ func httpsRedirectHandler(httpsPort int) http.Handler {
 type gateway struct {
 	manager          *Manager
 	ca               *CA
+	caMu             sync.RWMutex
 	csrf             string
+	stop             func()
 	dashboardEnabled bool
 	health           *daemonHealth
 	proxies          *proxyManager
 	proxyMu          sync.Mutex
+}
+
+func (g *gateway) certificateFor(host string) (*tls.Certificate, error) {
+	g.caMu.RLock()
+	ca := g.ca
+	g.caMu.RUnlock()
+	if ca == nil {
+		return nil, errors.New("LocalHTTPS CA is unavailable")
+	}
+	return ca.certificateFor(host)
+}
+
+func (g *gateway) renewIssuer() error {
+	g.caMu.Lock()
+	defer g.caMu.Unlock()
+	return g.ca.renewIssuer()
+}
+
+func (g *gateway) rotateRoot() error {
+	ca, err := rotateRootCA(g.manager.dataDir)
+	if err != nil {
+		return err
+	}
+	g.caMu.Lock()
+	g.ca = ca
+	g.caMu.Unlock()
+	return nil
 }
 
 type proxyManager struct {
@@ -131,8 +162,12 @@ func (m *proxyManager) proxyFor(route Route) (*httputil.ReverseProxy, error) {
 		Transport: transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			pr.Out.Host = pr.In.Host
 			pr.SetXForwarded()
+			if route.HostRewrite != "" {
+				pr.Out.Host = route.HostRewrite
+			} else {
+				pr.Out.Host = pr.In.Host
+			}
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
 			http.Error(rw, "Upstream unavailable: "+err.Error(), http.StatusBadGateway)

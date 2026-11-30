@@ -23,6 +23,36 @@ func systemControlHandler(registry *systemServiceRegistry) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/system/namespace":
+			if namespace, ok := registry.namespaceForUser(uid); ok {
+				_ = json.NewEncoder(w).Encode(namespace)
+				return
+			}
+			http.Error(w, "system namespace is not delegated", http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/system/namespace":
+			var request struct {
+				SocketPath string `json:"socketPath"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			namespace, pattern, err := registry.delegateNamespace(uid, request.SocketPath)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(struct {
+				systemNamespace
+				Pattern string `json:"pattern"`
+			}{systemNamespace: namespace, Pattern: pattern})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/system/namespace":
+			if err := registry.removeNamespace(uid); err != nil {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/system/services":
 			_ = json.NewEncoder(w).Encode(registry.ListForUser(uid))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/system/services":

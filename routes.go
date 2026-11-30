@@ -15,11 +15,12 @@ import (
 )
 
 type Route struct {
-	Name       string    `json:"name"`
-	Upstream   string    `json:"upstream"`
-	CreatedAt  time.Time `json:"createdAt"`
-	Discovered bool      `json:"-"`
-	SocketUID  *uint32   `json:"-"`
+	Name        string    `json:"name"`
+	Upstream    string    `json:"upstream"`
+	CreatedAt   time.Time `json:"createdAt"`
+	Discovered  bool      `json:"-"`
+	SocketUID   *uint32   `json:"-"`
+	HostRewrite string    `json:"-"`
 }
 
 type persistedState struct {

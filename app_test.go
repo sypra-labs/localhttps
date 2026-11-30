@@ -413,11 +413,11 @@ func (inconsistentServiceSource) List() []Route {
 }
 
 func TestSystemRouteName(t *testing.T) {
-	got, err := systemRouteName(1000, "api")
-	if want := "u1000--api"; err != nil || got != want {
+	got, err := systemRouteNameForUsername("alice", "api")
+	if want := "alice--api"; err != nil || got != want {
 		t.Fatalf("system route name = %q, %v; want %q, nil", got, err, want)
 	}
-	if _, err := systemRouteName(1000, "Invalid"); err == nil {
+	if _, err := systemRouteNameForUsername("alice", "Invalid"); err == nil {
 		t.Fatal("invalid system service name must be rejected")
 	}
 }
@@ -656,6 +656,73 @@ func TestCertificateDiagnosticsValidateHealthyChain(t *testing.T) {
 	}
 }
 
+func TestExplicitIssuerRenewalReplacesIssuer(t *testing.T) {
+	directory := t.TempDir()
+	ca, err := loadOrCreateCA(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := ca.issuerCert.SerialNumber.String()
+	if err := ca.renewIssuer(); err != nil {
+		t.Fatal(err)
+	}
+	if ca.issuerCert.SerialNumber.String() == previous {
+		t.Fatal("issuer renewal kept the previous certificate")
+	}
+	if err := ca.issuerCert.CheckSignatureFrom(ca.cert); err != nil {
+		t.Fatalf("renewed issuer is not signed by root: %v", err)
+	}
+}
+
+func TestExplicitRootRotationPreservesPriorRoot(t *testing.T) {
+	directory := t.TempDir()
+	ca, err := loadOrCreateCA(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := ca.cert.SerialNumber.String()
+	if _, err := ca.certificateFor("api.localhost"); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := rotateRootCA(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replacement.cert.SerialNumber.String() == previous {
+		t.Fatal("root rotation kept the previous root")
+	}
+	replaced, err := filepath.Glob(filepath.Join(rootCADirectory(directory), "root-ca.crt.replaced-*"))
+	if err != nil || len(replaced) != 1 {
+		t.Fatalf("replaced root files = %v, err = %v", replaced, err)
+	}
+	diagnostics, err := diagnoseCA(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !diagnostics.healthy() {
+		t.Fatalf("rotated CA diagnostics:\n%s", formatCADiagnostics(diagnostics))
+	}
+}
+
+func TestExplicitCAInitializationAndRemoval(t *testing.T) {
+	directory := t.TempDir()
+	if _, err := initializeCA(directory); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := initializeCA(directory); err == nil {
+		t.Fatal("initialization must not replace an existing root")
+	}
+	if err := removeCA(directory); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(rootCADirectory(directory), "root-ca.crt")); !os.IsNotExist(err) {
+		t.Fatalf("root certificate still exists after removal: %v", err)
+	}
+	if _, err := initializeCA(directory); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSystemRegistryExcludesPersonalSources(t *testing.T) {
 	manager, err := newManager(t.TempDir())
 	if err != nil {
@@ -667,6 +734,87 @@ func TestSystemRegistryExcludesPersonalSources(t *testing.T) {
 	manager.enableSystemRegistry()
 	if _, ok := manager.route("personal"); ok {
 		t.Fatal("system registry must not expose personal manual routes")
+	}
+}
+
+func TestSystemNamespaceRouteRewritesHost(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sockets are unavailable on Windows")
+	}
+	socketPath := filepath.Join(t.TempDir(), "router.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	info, err := os.Lstat(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, ok := socketOwnerUID(info)
+	if !ok {
+		t.Fatal("could not determine socket owner")
+	}
+	registry := newSystemServiceRegistry()
+	registry.namespaces["alice"] = systemNamespace{UID: uid, Username: "alice", SocketPath: socketPath}
+	route, ok := registry.Lookup("alice--api")
+	if !ok {
+		t.Fatal("delegated namespace route was not found")
+	}
+	if route.HostRewrite != "api.localhost" {
+		t.Fatalf("host rewrite = %q, want api.localhost", route.HostRewrite)
+	}
+}
+
+func TestProxyAppliesHostRewrite(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "api.localhost" {
+			t.Errorf("upstream Host = %q, want api.localhost", r.Host)
+		}
+		_, _ = io.WriteString(w, "rewritten")
+	}))
+	defer upstream.Close()
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.Lock()
+	manager.state.Routes["alice--api"] = Route{Name: "alice--api", Upstream: upstream.URL, HostRewrite: "api.localhost"}
+	manager.mu.Unlock()
+	request := httptest.NewRequest(http.MethodGet, "https://alice--api.localhost/", nil)
+	request.Host = "alice--api.localhost"
+	response := httptest.NewRecorder()
+	(&gateway{manager: manager}).ServeHTTP(response, request)
+	if response.Code != http.StatusOK || response.Body.String() != "rewritten" {
+		t.Fatalf("rewritten proxy response = %d %q", response.Code, response.Body.String())
+	}
+}
+
+func TestDashboardRendersOperationalControls(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := loadOrCreateCA(manager.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := &gateway{manager: manager, ca: ca, csrf: "csrf", dashboardEnabled: true}
+	request := httptest.NewRequest(http.MethodGet, "https://localhttps.localhost/", nil)
+	request.Host = dashboardHost
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("dashboard status = %d", response.Code)
+	}
+	body := response.Body.String()
+	for _, action := range []string{"/services", "/delegates", "/ca/renew-issuer", "/ca/rotate-root", "/ca/remove", "/lifecycle/stop"} {
+		if !strings.Contains(body, action) {
+			t.Fatalf("dashboard is missing %s", action)
+		}
+	}
+	if strings.Contains(body, "%!s") {
+		t.Fatalf("dashboard format failure: %s", body)
 	}
 }
 
