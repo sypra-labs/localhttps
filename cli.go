@@ -279,6 +279,48 @@ func cliSocketDir(args []string) error {
 	return nil
 }
 
+func cliSystemRegister(args []string) error {
+	fs := flag.NewFlagSet("system-register", flag.ContinueOnError)
+	socketPath := fs.String("socket", "", "absolute Unix-domain socket path")
+	if len(args) == 0 {
+		return errors.New("usage: localhttps system-register <name> --socket /absolute/path.sock")
+	}
+	name := args[0]
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *socketPath == "" {
+		return errors.New("usage: localhttps system-register <name> --socket /absolute/path.sock")
+	}
+	client, ok := systemControlClient()
+	if !ok {
+		return errors.New("system control socket is unavailable; start a Linux system-mode daemon")
+	}
+	body, _ := json.Marshal(map[string]string{"name": name, "socketPath": *socketPath})
+	req, err := http.NewRequest(http.MethodPost, "http://localhttps/v1/system/services", strings.NewReader(string(body)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		message, _ := io.ReadAll(resp.Body)
+		return errors.New(strings.TrimSpace(string(message)))
+	}
+	var result struct {
+		Host string `json:"host"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return err
+	}
+	fmt.Println("Registered https://" + result.Host)
+	return nil
+}
+
 func printGuide() error {
 	dir, err := dataDirectory()
 	if err != nil {
@@ -294,7 +336,22 @@ func printGuide() error {
 	return nil
 }
 
-func cliTrust() error {
+func cliTrust(args []string) error {
+	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
+	system := fs.Bool("system", false, "trust the root certificate published by a Linux system-mode daemon")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: localhttps trust [--system]")
+	}
+	if *system {
+		if err := trustSystemRoot(); err != nil {
+			return err
+		}
+		fmt.Println("The system-mode LocalHTTPS root certificate is trusted by the operating system. Restart open browsers, then reload your .localhost URL.")
+		return nil
+	}
 	if err := trustRoot(); err != nil {
 		return err
 	}
@@ -307,7 +364,7 @@ func printUsage() {
 	fmt.Print(`LocalHTTPS - local HTTPS routes for localhost services
 
 Usage:
-  localhttps serve [--port 443] [--http-port 80] [--mode cli|ui] [--control-port 49543]
+  localhttps serve [--port 443] [--http-port 80] [--mode personal|system|cli|ui] [--control-port 49543]
   localhttps start [serve options]
   localhttps stop
   localhttps status
@@ -317,7 +374,8 @@ Usage:
   localhttps list
   localhttps remove <name>
   localhttps socket-dir
-  localhttps trust
+  localhttps system-register <name> --socket /absolute/path.sock
+  localhttps trust [--system]
   localhttps trust-guide
 
 The dashboard is available at https://localhttps.localhost in ui or both mode.

@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +19,7 @@ type Route struct {
 	Upstream   string    `json:"upstream"`
 	CreatedAt  time.Time `json:"createdAt"`
 	Discovered bool      `json:"-"`
+	SocketUID  *uint32   `json:"-"`
 }
 
 type persistedState struct {
@@ -32,6 +32,7 @@ type Manager struct {
 	state     persistedState
 	services  map[string]discoveredService
 	delegates map[string]delegate
+	registry  *serviceRegistry
 }
 
 func newManager(dataDir string) (*Manager, error) {
@@ -59,6 +60,7 @@ func newManager(dataDir string) (*Manager, error) {
 	if err := m.loadDelegates(); err != nil {
 		return nil, err
 	}
+	m.registry = newServiceRegistry(manualRouteSource{m}, unixSocketSource{dataDir}, leasedTCPSource{m})
 	return m, nil
 }
 
@@ -151,40 +153,11 @@ func (m *Manager) remove(name string) error {
 }
 
 func (m *Manager) routes() []Route {
-	m.mu.RLock()
-	routes := make([]Route, 0, len(m.state.Routes))
-	known := make(map[string]bool, len(m.state.Routes))
-	for _, r := range m.state.Routes {
-		routes = append(routes, r)
-		known[r.Name] = true
-	}
-	m.mu.RUnlock()
-	for _, route := range socketRoutes(m.dataDir) {
-		if !known[route.Name] {
-			routes = append(routes, route)
-			known[route.Name] = true
-		}
-	}
-	for _, route := range m.serviceRoutes() {
-		if !known[route.Name] {
-			routes = append(routes, route)
-		}
-	}
-	sort.Slice(routes, func(i, j int) bool { return routes[i].Name < routes[j].Name })
-	return routes
+	return m.registry.List()
 }
 
 func (m *Manager) route(name string) (Route, bool) {
-	m.mu.RLock()
-	r, ok := m.state.Routes[name]
-	m.mu.RUnlock()
-	if ok {
-		return r, true
-	}
-	if r, ok := socketRoute(m.dataDir, name); ok {
-		return r, true
-	}
-	return m.serviceRoute(name)
+	return m.registry.Lookup(name)
 }
 
 func socketDirectory(dataDir string) string {
@@ -200,8 +173,12 @@ func socketRoute(dataDir, name string) (Route, bool) {
 	if err != nil || info.Mode()&os.ModeSocket == 0 || !socketOwnedByCurrentUser(info) {
 		return Route{}, false
 	}
+	uid, ok := socketOwnerUID(info)
+	if !ok {
+		return Route{}, false
+	}
 	upstream := (&url.URL{Scheme: "http+unix", Path: path}).String()
-	return Route{Name: name, Upstream: upstream, Discovered: true}, true
+	return Route{Name: name, Upstream: upstream, Discovered: true, SocketUID: &uid}, true
 }
 
 func socketRoutes(dataDir string) []Route {

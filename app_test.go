@@ -303,6 +303,64 @@ func TestValidName(t *testing.T) {
 	}
 }
 
+func TestServiceRegistryUsesSourcePriority(t *testing.T) {
+	first := testServiceSource{name: "first", routes: map[string]Route{"api": {Name: "api", Upstream: "http://127.0.0.1:3000"}}}
+	second := testServiceSource{name: "second", routes: map[string]Route{"api": {Name: "api", Upstream: "http://127.0.0.1:3001"}, "web": {Name: "web", Upstream: "http://127.0.0.1:3002"}}}
+	registry := newServiceRegistry(first, second)
+	route, ok := registry.Lookup("api")
+	if !ok || route.Upstream != "http://127.0.0.1:3000" {
+		t.Fatalf("priority route = %#v, found = %t", route, ok)
+	}
+	routes := registry.List()
+	if len(routes) != 2 {
+		t.Fatalf("route count = %d, want 2", len(routes))
+	}
+}
+
+type testServiceSource struct {
+	name   string
+	routes map[string]Route
+}
+
+func (s testServiceSource) Name() string { return s.name }
+func (s testServiceSource) Lookup(name string) (Route, bool) {
+	route, ok := s.routes[name]
+	return route, ok
+}
+func (s testServiceSource) List() []Route {
+	routes := make([]Route, 0, len(s.routes))
+	for _, route := range s.routes {
+		routes = append(routes, route)
+	}
+	return routes
+}
+
+func TestSystemRouteName(t *testing.T) {
+	got, err := systemRouteName(1000, "api")
+	if want := "u1000--api"; err != nil || got != want {
+		t.Fatalf("system route name = %q, %v; want %q, nil", got, err, want)
+	}
+	if _, err := systemRouteName(1000, "Invalid"); err == nil {
+		t.Fatal("invalid system service name must be rejected")
+	}
+}
+
+func TestProxyManagerReusesProxy(t *testing.T) {
+	manager := newProxyManager()
+	route := Route{Name: "api", Upstream: "http://127.0.0.1:3000"}
+	first, err := manager.proxyFor(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := manager.proxyFor(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatal("proxy manager did not reuse the upstream proxy")
+	}
+}
+
 func TestCAMintsDistinctCertificatesForEachHost(t *testing.T) {
 	ca, err := loadOrCreateCA(t.TempDir())
 	if err != nil {

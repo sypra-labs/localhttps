@@ -1,0 +1,71 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+)
+
+type peerContextKey struct{}
+
+func peerUIDFromRequest(r *http.Request) (uint32, bool) {
+	uid, ok := r.Context().Value(peerContextKey{}).(uint32)
+	return uid, ok
+}
+
+func systemControlHandler(registry *systemServiceRegistry) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid, ok := peerUIDFromRequest(r)
+		if !ok {
+			http.Error(w, "OS peer credentials are required", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/system/services":
+			_ = json.NewEncoder(w).Encode(registry.ListForUser(uid))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/system/services":
+			var request struct {
+				Name       string `json:"name"`
+				SocketPath string `json:"socketPath"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			service, host, err := registry.register(uid, request.Name, request.SocketPath)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(struct {
+				systemService
+				Host string `json:"host"`
+			}{systemService: service, Host: host})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/system/services":
+			var request struct {
+				Name string `json:"name"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if err := registry.remove(uid, request.Name); err != nil {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+func systemConnContext(ctx context.Context, conn net.Conn) context.Context {
+	if uid, ok := peerUID(conn); ok {
+		return context.WithValue(ctx, peerContextKey{}, uid)
+	}
+	return ctx
+}

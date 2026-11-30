@@ -19,6 +19,21 @@ func trustRoot() error {
 		return err
 	}
 	certificate := filepath.Join(dataDir, "pki", "root-ca.crt")
+	return trustCertificate(certificate)
+}
+
+func trustSystemRoot() error {
+	certificate, ok := systemRootCertificatePath()
+	if !ok {
+		return errors.New("system-mode certificate trust is available only on Linux")
+	}
+	if _, err := os.Stat(certificate); err != nil {
+		return fmt.Errorf("system-mode root certificate is unavailable; start the system daemon first: %w", err)
+	}
+	return trustCertificate(certificate)
+}
+
+func trustCertificate(certificate string) error {
 	switch runtime.GOOS {
 	case "windows":
 		if err := runTrustCommand("certutil", "-user", "-f", "-addstore", "Root", certificate); err != nil {

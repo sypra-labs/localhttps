@@ -17,11 +17,11 @@ import (
 func normalizeMode(mode string) (string, error) {
 	switch mode {
 	case "":
-		return "both", nil
-	case "cli", "ui":
+		return "personal", nil
+	case "cli", "ui", "personal", "system":
 		return mode, nil
 	default:
-		return "", errors.New("mode must be cli or ui; omit --mode for both interfaces")
+		return "", errors.New("mode must be personal, system, cli, or ui")
 	}
 }
 
@@ -30,7 +30,7 @@ func runServe(args []string) error {
 	port := fs.Int("port", defaultPort, "local HTTPS port")
 	httpPort := fs.Int("http-port", 80, "loopback HTTP redirect port; set to 0 to disable")
 	apiPort := fs.Int("control-port", controlPort, "loopback control API port")
-	mode := fs.String("mode", "", "explicit interface mode: cli or ui")
+	mode := fs.String("mode", "", "gateway mode: personal (default), system, cli, or ui")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -41,7 +41,21 @@ func runServe(args []string) error {
 	if *httpPort < 0 || *httpPort > 65535 {
 		return errors.New("http-port must be between 0 and 65535")
 	}
+	serviceMode := runMode
+	interfaceMode := "both"
+	if runMode == "cli" || runMode == "ui" {
+		serviceMode = "personal"
+		interfaceMode = runMode
+	}
+	if serviceMode == "system" {
+		if err := validateSystemMode(); err != nil {
+			return err
+		}
+	}
 	dataDir, err := dataDirectory()
+	if serviceMode == "system" {
+		dataDir, err = systemDataDirectory()
+	}
 	if err != nil {
 		return err
 	}
@@ -53,9 +67,18 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	var systemRegistry *systemServiceRegistry
+	if serviceMode == "system" {
+		systemRegistry = manager.enableSystemRegistry()
+	}
 	ca, err := loadOrCreateCA(dataDir)
 	if err != nil {
 		return err
+	}
+	if serviceMode == "system" {
+		if err := publishSystemRootCertificate(dataDir); err != nil {
+			return fmt.Errorf("publish system root certificate: %w", err)
+		}
 	}
 	token, err := ensureToken(dataDir)
 	if err != nil {
@@ -65,7 +88,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	gateway := &gateway{manager: manager, ca: ca, csrf: csrf, dashboardEnabled: runMode != "cli"}
+	gateway := &gateway{manager: manager, ca: ca, csrf: csrf, dashboardEnabled: interfaceMode != "cli"}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) { return ca.certificateFor(info.ServerName) }}
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -106,7 +129,7 @@ func runServe(args []string) error {
 	}
 	// UI-only mode retains only authenticated lifecycle endpoints on the local
 	// control listener. Route-management endpoints remain disabled.
-	control := controlHandler(manager, token, runMode != "ui", lifecycleControl{mode: runMode, namespace: namespace, stop: stop})
+	control := controlHandler(manager, token, interfaceMode != "ui", lifecycleControl{mode: serviceMode, namespace: namespace, stop: stop})
 	if unixListener, cleanupUnixSocket, supported, err := openUnixControlSocket(dataDir); err != nil {
 		return fmt.Errorf("open Unix control socket: %w", err)
 	} else if supported {
@@ -115,6 +138,19 @@ func runServe(args []string) error {
 		defer cleanupUnixSocket()
 		go func() { _ = unixServer.Serve(unixListener) }()
 	}
+	if serviceMode == "system" {
+		listener, cleanupSystemSocket, supported, err := openSystemControlSocket()
+		if err != nil {
+			return fmt.Errorf("open system control socket: %w", err)
+		}
+		if !supported {
+			return errors.New("system control socket is unavailable on this platform")
+		}
+		systemServer := &http.Server{Handler: systemControlHandler(systemRegistry), ConnContext: systemConnContext, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+		servers = append(servers, systemServer)
+		defer cleanupSystemSocket()
+		go func() { _ = systemServer.Serve(listener) }()
+	}
 	if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *apiPort), control, nil); err != nil {
 		return fmt.Errorf("listen on control port: %w", err)
 	}
@@ -122,10 +158,10 @@ func runServe(args []string) error {
 		return fmt.Errorf("save runtime state: %w", err)
 	}
 	defer func() { _ = removeRuntimeState(dataDir) }()
-	if runMode == "cli" {
+	if interfaceMode == "cli" {
 		fmt.Printf("%s is running in CLI mode. Data: %s\n", productName, dataDir)
 	} else {
-		fmt.Printf("%s is running in %s mode. Dashboard: https://%s (data: %s)\n", productName, runMode, dashboardHost, dataDir)
+		fmt.Printf("%s is running in %s mode. Dashboard: https://%s (data: %s)\n", productName, serviceMode, dashboardHost, dataDir)
 	}
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

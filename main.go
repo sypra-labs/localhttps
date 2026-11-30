@@ -32,10 +32,12 @@ func main() {
 		err = cliRemove(os.Args[2:])
 	case "socket-dir":
 		err = cliSocketDir(os.Args[2:])
+	case "system-register":
+		err = cliSystemRegister(os.Args[2:])
 	case "trust-guide":
 		err = printGuide()
 	case "trust":
-		err = cliTrust()
+		err = cliTrust(os.Args[2:])
 	case "help", "--help", "-h":
 		printUsage()
 	default:

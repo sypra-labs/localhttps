@@ -10,7 +10,9 @@ It is a single Go binary: it contains a localhost-only reverse proxy, a small br
 - `cli.go` — command-line commands and local client requests.
 - `server.go` — listener lifecycle and runtime modes.
 - `routes.go` — persistent route registry and upstream validation.
+- `registry.go` — common service-source registry and source precedence.
 - `proxy.go` — host routing, reverse proxying, and HTTP-to-HTTPS redirects.
+- `system_registry.go` — Linux system-mode delegated socket registry.
 - `ca.go` — local CA and leaf-certificate lifecycle.
 - `control.go` — authenticated loopback control API.
 - `dashboard.go` — browser dashboard handlers and markup.
@@ -79,11 +81,12 @@ Start the gateway in the mode that suits the installation environment:
 
 | Mode | Command | Use case |
 |---|---|---|
-| Both (default) | `localhttps serve` | Local development with CLI and browser dashboard. |
-| CLI only | `localhttps serve --mode cli` | Terminals, headless systems, or teams that manage routes with scripts. |
-| UI only | `localhttps serve --mode ui` | Developers who only want the browser dashboard. |
+| Personal (default) | `localhttps serve` or `localhttps serve --mode personal` | Per-user gateway with CLI and browser dashboard. |
+| System | `sudo localhttps serve --mode system` | Linux-only privileged gateway with peer-authenticated per-user socket registration. |
+| CLI only | `localhttps serve --mode cli` | Personal mode compatibility shortcut for terminals/headless systems. |
+| UI only | `localhttps serve --mode ui` | Personal mode compatibility shortcut for the browser dashboard. |
 
-CLI-only mode does not expose the dashboard. UI-only mode disables CLI route-management endpoints, while retaining a private authenticated loopback lifecycle endpoint for `start`, `status`, and `stop`. Both mode enables all interfaces.
+CLI-only mode does not expose the dashboard. UI-only mode disables CLI route-management endpoints, while retaining a private authenticated loopback lifecycle endpoint for `start`, `status`, and `stop`. System mode requires Linux and root privileges; it adds a peer-authenticated system control socket. The default personal mode enables both personal interfaces.
 
 ### Start the gateway
 
@@ -174,6 +177,18 @@ Have the application bind its HTTP server to the returned directory using the re
 
 The directory is private to the current user. A manually configured CLI or dashboard route always takes precedence over a discovered socket with the same name. macOS and Linux support this mechanism natively. On Windows, use the equivalent loopback TCP pattern (`http://127.0.0.1:<port>`) with either the manual route flow or the TCP discovery registry below; Windows named pipes are not HTTP sockets and require an application-specific adapter.
 
+### System-mode socket registration
+
+Linux system mode provides a privileged gateway for multiple local users. A user registers their own service over the daemon's system Unix control socket:
+
+```sh
+sudo localhttps serve --mode system
+localhttps trust --system
+localhttps system-register api --socket /run/user/1000/api.sock
+```
+
+The daemon publishes only its public root certificate at `/etc/localhttps/root-ca.crt`; each desktop user should run `localhttps trust --system` once before using its routes. The private CA key stays in the daemon's private state directory. The daemon receives the caller's kernel peer UID, derives a unique hostname such as `u1000--api.localhost`, and verifies that the socket belongs to that UID before accepting the registration. Before each connection it checks the filesystem socket again and, on Linux, confirms the connected server's kernel peer UID before forwarding any HTTP. This two-stage proof prevents one user from registering, replacing, or serving another user's socket. System registrations are in-memory and must be submitted again after a system daemon restart. This is deliberately Unix/Linux-only; Windows requires a named-pipe ACL implementation before it can provide equivalent OS-peer authentication.
+
 ### Automatic loopback TCP discovery
 
 Loopback TCP is supported on Windows, macOS, and Linux. TCP ports do not carry a hostname, so a service self-registers through LocalHTTPS's authenticated local registry with a short lease:
@@ -197,7 +212,7 @@ LOCALHTTPS_NAMESPACE=team-a localhttps socket-dir
 
 Each namespace has its own constrained intermediate CA, control token, socket directory, route store, and discovery registry; the per-user root CA stays the common trust anchor. If multiple namespaces run at the same time, give each service distinct HTTPS, HTTP, and control ports with `localhttps start --port ... --http-port ... --control-port ...`.
 
-Namespaces are per-user data isolation, not OS-identity routing. Loopback ports and `app.localhost` are machine-global, so one standard-port daemon should own a hostname at a time. A true system-wide multi-user daemon needs OS-native peer authentication (Unix peer credentials and Windows named-pipe ACLs) plus an explicit user-qualified hostname policy; LocalHTTPS does not claim that model yet.
+Namespaces are per-user data isolation, not OS-identity routing. Loopback ports and `app.localhost` are machine-global, so one standard-port daemon should own a hostname at a time. On Linux, system mode supplies the distinct system-wide model: it uses OS peer credentials and user-qualified hostnames such as `u1000--app.localhost`. Windows and macOS remain personal-mode platforms until they have an equivalent peer-authenticated control transport.
 
 ### Delegating route management
 
@@ -228,7 +243,7 @@ On Unix systems, owner commands use a private owner-only Unix control socket by 
 ## CLI
 
 ```text
-localhttps serve [--port 443] [--http-port 80] [--mode cli|ui] [--control-port 49543]
+localhttps serve [--port 443] [--http-port 80] [--mode personal|system|cli|ui] [--control-port 49543]
 localhttps start [serve options]
 localhttps stop
 localhttps status
@@ -238,7 +253,8 @@ localhttps delegate <create|list|revoke> [name]
 localhttps list
 localhttps remove <name>
 localhttps socket-dir
-localhttps trust
+localhttps system-register <name> --socket /absolute/path.sock
+localhttps trust [--system]
 localhttps trust-guide
 ```
 
@@ -255,6 +271,8 @@ Route names must be lowercase DNS labels, such as `test`, `api`, or `my-app`. `l
 - TCP discovery requires an authenticated, lease-based self-registration; arbitrary listening ports are never scanned.
 - Delegates receive revocable route-management tokens; CA keys and lifecycle controls remain owner-only.
 - On Unix, owner control uses an owner-only Unix socket; delegated and Windows control remains authenticated TCP.
+- System mode derives user-qualified hostnames from Linux peer credentials, rechecks delegated socket ownership before dialing, and verifies the connected Unix peer before forwarding.
+- The proxy manager reuses one reverse-proxy instance and transport per upstream/owner identity, while never sharing a delegated Unix-socket transport across users.
 - The local CA has a unique root per installation. Leaf certificates last 30 days and renew automatically.
 - This is a development tool, not an internet-facing reverse proxy.
 
