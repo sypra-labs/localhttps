@@ -184,6 +184,8 @@ localhttps announce api --to http://127.0.0.1:3000 --lease 30s --keepalive
 
 `--keepalive` renews the service lease until interrupted. An app can implement the same authenticated `POST /v1/services` heartbeat itself using the per-user LocalHTTPS control token; it sends `name`, `upstream`, and `leaseSeconds`. If heartbeats stop, the mapping automatically expires. This avoids port scanning and lets the daemon know the intended hostname. Manual CLI/dashboard routes win over both TCP and socket discoveries.
 
+The daemon actively removes expired leases once per second. `GET /v1/services` returns the active leased services for authenticated diagnostics.
+
 ## Namespaces and multiple users
 
 LocalHTTPS data is already separated by operating-system user. To create an additional isolated namespace for the same user, set `LOCALHTTPS_NAMESPACE` to a lowercase DNS label before running LocalHTTPS and its client commands:
@@ -219,6 +221,10 @@ Delegated manual route management requires a daemon running in the default `both
 
 Delegation is capability-token based, not an assertion of the caller's operating-system identity. Keep tokens in each delegate's private credential store and revoke them immediately if exposed.
 
+### Control channels
+
+On Unix systems, owner commands use a private owner-only Unix control socket by default. The loopback TCP control listener remains available for delegates and for Windows, always requiring its bearer credential. Set `LOCALHTTPS_CONTROL_PORT` to select the owner daemon's TCP control port when connecting from another local user.
+
 ## CLI
 
 ```text
@@ -248,6 +254,7 @@ Route names must be lowercase DNS labels, such as `test`, `api`, or `my-app`. `l
 - The Unix socket directory is owner-only (`0700`); discovered sockets must be real socket files owned by the current user.
 - TCP discovery requires an authenticated, lease-based self-registration; arbitrary listening ports are never scanned.
 - Delegates receive revocable route-management tokens; CA keys and lifecycle controls remain owner-only.
+- On Unix, owner control uses an owner-only Unix socket; delegated and Windows control remains authenticated TCP.
 - The local CA has a unique root per installation. Leaf certificates last 30 days and renew automatically.
 - This is a development tool, not an internet-facing reverse proxy.
 

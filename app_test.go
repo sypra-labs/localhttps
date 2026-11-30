@@ -76,6 +76,46 @@ func TestLifecycleEndpoints(t *testing.T) {
 	}
 }
 
+func TestUnixControlSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix control socket is unavailable on Windows")
+	}
+	dataDir := t.TempDir()
+	manager, err := newManager(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, cleanup, supported, err := openUnixControlSocket(dataDir)
+	if err != nil || !supported {
+		t.Fatalf("open control socket: supported=%t err=%v", supported, err)
+	}
+	t.Cleanup(cleanup)
+	server := &http.Server{Handler: controlHandler(manager, "test-token", false, lifecycleControl{mode: "ui", namespace: "default", stop: func() {}})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+	})
+	client, ok := unixControlClient(dataDir)
+	if !ok {
+		t.Fatal("Unix control client was not available")
+	}
+	request, err := http.NewRequest(http.MethodGet, "http://localhttps/v1/lifecycle/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer test-token")
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("Unix control status = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+}
+
 func TestSocketDiscovery(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix-domain sockets are not used for discovery on Windows")

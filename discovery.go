@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -76,4 +77,28 @@ func (m *Manager) serviceRoutes() []Route {
 		routes = append(routes, Route{Name: service.Name, Upstream: service.Upstream, Discovered: true})
 	}
 	return routes
+}
+
+func (m *Manager) pruneExpiredServices() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	for name, service := range m.services {
+		if now.After(service.ExpiresAt) {
+			delete(m.services, name)
+		}
+	}
+}
+
+func (m *Manager) watchServiceLeases(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.pruneExpiredServices()
+		}
+	}
 }

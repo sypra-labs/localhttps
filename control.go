@@ -91,6 +91,8 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/services":
+			_ = json.NewEncoder(w).Encode(m.serviceRoutes())
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/services":
 			var request struct {
 				Name         string `json:"name"`

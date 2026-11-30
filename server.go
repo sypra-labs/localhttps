@@ -71,6 +71,7 @@ func runServe(args []string) error {
 	defer stopSignals()
 	ctx, stop := context.WithCancel(signalCtx)
 	defer stop()
+	go manager.watchServiceLeases(ctx)
 	servers := make([]*http.Server, 0, 5)
 	start := func(network, address string, handler http.Handler, config *tls.Config) error {
 		ln, err := net.Listen(network, address)
@@ -105,7 +106,16 @@ func runServe(args []string) error {
 	}
 	// UI-only mode retains only authenticated lifecycle endpoints on the local
 	// control listener. Route-management endpoints remain disabled.
-	if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *apiPort), controlHandler(manager, token, runMode != "ui", lifecycleControl{mode: runMode, namespace: namespace, stop: stop}), nil); err != nil {
+	control := controlHandler(manager, token, runMode != "ui", lifecycleControl{mode: runMode, namespace: namespace, stop: stop})
+	if unixListener, cleanupUnixSocket, supported, err := openUnixControlSocket(dataDir); err != nil {
+		return fmt.Errorf("open Unix control socket: %w", err)
+	} else if supported {
+		unixServer := &http.Server{Handler: control, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+		servers = append(servers, unixServer)
+		defer cleanupUnixSocket()
+		go func() { _ = unixServer.Serve(unixListener) }()
+	}
+	if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *apiPort), control, nil); err != nil {
 		return fmt.Errorf("listen on control port: %w", err)
 	}
 	if err := saveRuntimeState(dataDir, runtimeState{ControlPort: *apiPort}); err != nil {

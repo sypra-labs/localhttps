@@ -34,21 +34,32 @@ func controlRequest(method, path string, body io.Reader) (*http.Response, error)
 		return nil, err
 	}
 	token := strings.TrimSpace(os.Getenv("LOCALHTTPS_DELEGATION_TOKEN"))
-	if token == "" {
+	delegated := token != ""
+	if !delegated {
 		token, err = ensureToken(dataDir)
 		if err != nil {
 			return nil, err
 		}
 	}
 	port := controlPortForData(dataDir)
+	explicitTCPPort := false
 	if configuredPort := strings.TrimSpace(os.Getenv("LOCALHTTPS_CONTROL_PORT")); configuredPort != "" {
 		parsed, err := strconv.Atoi(configuredPort)
 		if err != nil || parsed < 1 || parsed > 65535 {
 			return nil, errors.New("LOCALHTTPS_CONTROL_PORT must be a valid port")
 		}
 		port = parsed
+		explicitTCPPort = true
 	}
-	req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), body)
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
+	client := &http.Client{Timeout: 5 * time.Second}
+	if !delegated && !explicitTCPPort {
+		if unixClient, ok := unixControlClient(dataDir); ok {
+			client = unixClient
+			endpoint = "http://localhttps" + path
+		}
+	}
+	req, err := http.NewRequest(method, endpoint, body)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +67,7 @@ func controlRequest(method, path string, body io.Reader) (*http.Response, error)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	return (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	return client.Do(req)
 }
 
 func cliExpose(args []string) error {
