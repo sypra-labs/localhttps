@@ -36,14 +36,13 @@ func newManager(dataDir string) (*Manager, error) {
 	}
 	m := &Manager{dataDir: dataDir, state: persistedState{Routes: map[string]Route{}}}
 	b, err := os.ReadFile(filepath.Join(dataDir, "routes.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return m, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if err := json.Unmarshal(b, &m.state); err != nil {
-		return nil, fmt.Errorf("read routes: %w", err)
+	if err == nil {
+		if err := json.Unmarshal(b, &m.state); err != nil {
+			return nil, fmt.Errorf("read routes: %w", err)
+		}
 	}
 	if m.state.Routes == nil {
 		m.state.Routes = map[string]Route{}

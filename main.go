@@ -22,6 +22,8 @@ func main() {
 		err = cliRemove(os.Args[2:])
 	case "trust-guide":
 		err = printGuide()
+	case "trust":
+		err = cliTrust()
 	case "help", "--help", "-h":
 		printUsage()
 	default:

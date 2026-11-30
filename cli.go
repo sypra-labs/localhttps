@@ -123,6 +123,15 @@ func printGuide() error {
 	return nil
 }
 
+func cliTrust() error {
+	if err := trustRoot(); err != nil {
+		return err
+	}
+	fmt.Println("LocalHTTPS root certificate is trusted by the operating system. Restart open browsers, then reload your .localhost URL.")
+	fmt.Println("Firefox may still need its own certificate import; run 'localhttps trust-guide' for details.")
+	return nil
+}
+
 func printUsage() {
 	fmt.Print(`LocalHTTPS - local HTTPS routes for localhost services
 
@@ -131,6 +140,7 @@ Usage:
   localhttps expose <name> --to http://127.0.0.1:8081
   localhttps list
   localhttps remove <name>
+  localhttps trust
   localhttps trust-guide
 
 The dashboard is available at https://localhttps.localhost in ui or both mode.

@@ -41,15 +41,27 @@ Ensure Go's bin directory is on your `PATH`, then verify the install:
 localhttps help
 ```
 
-Alternatively, clone and build the repository:
+## Run from source
+
+Clone the repository, build the binary, then start the gateway from the project directory:
 
 ```sh
 git clone git@github.com:sypra-labs/localhttps.git
 cd localhttps
 go build -o localhttps .
+./localhttps serve
 ```
 
-On Windows, use `localhttps.exe` in the commands below.
+On Windows, use PowerShell and start the built binary with:
+
+```powershell
+git clone git@github.com:sypra-labs/localhttps.git
+cd localhttps
+go build -o localhttps.exe .
+.\localhttps.exe serve
+```
+
+For a development-only run without creating a binary, use `go run . serve`. Once it is running, follow the [certificate setup](#certificate-setup) section, then open `https://localhttps.localhost`.
 
 No package installer, system service, or external proxy is required. The same Go source and binary support Windows, macOS, and Linux.
 
@@ -83,7 +95,15 @@ Then use URLs with `:8443`, for example `https://test.localhost:8443`.
 
 ## Certificate setup
 
-On first start, LocalHTTPS creates a root certificate at its per-user configuration directory:
+On first start, LocalHTTPS creates a root certificate at its per-user configuration directory. Trust it before opening an app URL, otherwise the browser will correctly show a certificate safety warning:
+
+```sh
+localhttps trust
+```
+
+`trust` uses the native per-user trust store on Windows and macOS. On Linux it uses the platform certificate updater and may ask for `sudo`. Restart any browser that was already open after the command completes.
+
+For the certificate location and manual steps, run:
 
 ```sh
 localhttps trust-guide
@@ -101,7 +121,7 @@ Quick guide:
 
 Restart the browser after adding trust. Open `https://localhttps.localhost/healthz` to verify the installation.
 
-## Add a route
+## Add a route manually
 
 Start your application on a loopback address, then create its HTTPS route:
 
@@ -120,6 +140,7 @@ localhttps serve [--port 443] [--http-port 80] [--mode cli|ui] [--control-port 4
 localhttps expose <name> --to http://127.0.0.1:8081
 localhttps list
 localhttps remove <name>
+localhttps trust
 localhttps trust-guide
 ```
 
@@ -137,7 +158,7 @@ Route names must be lowercase DNS labels, such as `test`, `api`, or `my-app`. `l
 
 ### The browser reports an untrusted certificate
 
-Run `localhttps trust-guide`, import the displayed root certificate into the appropriate trust store, then restart the browser. Firefox can require its own import.
+Run `localhttps trust`, then fully restart the browser. Firefox can require a separate import; run `localhttps trust-guide` for its certificate path and manual steps.
 
 ### Port 80 or 443 is already in use or permission is denied
 
