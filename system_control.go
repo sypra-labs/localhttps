@@ -33,7 +33,7 @@ func systemControlHandler(registry *systemServiceRegistry) http.Handler {
 			var request struct {
 				SocketPath string `json:"socketPath"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			if err := decodeControlJSON(w, r, &request); err != nil {
 				respondError(w, http.StatusBadRequest, "decode system namespace delegation", err)
 				return
 			}
@@ -60,7 +60,7 @@ func systemControlHandler(registry *systemServiceRegistry) http.Handler {
 				Name       string `json:"name"`
 				SocketPath string `json:"socketPath"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			if err := decodeControlJSON(w, r, &request); err != nil {
 				respondError(w, http.StatusBadRequest, "decode system service registration", err)
 				return
 			}
@@ -78,7 +78,7 @@ func systemControlHandler(registry *systemServiceRegistry) http.Handler {
 			var request struct {
 				Name string `json:"name"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			if err := decodeControlJSON(w, r, &request); err != nil {
 				respondError(w, http.StatusBadRequest, "decode system service removal", err)
 				return
 			}

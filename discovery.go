@@ -124,7 +124,9 @@ func probeTCP(target *url.URL) bool {
 			port = "80"
 		}
 	}
-	connection, err := net.DialTimeout("tcp", net.JoinHostPort(target.Hostname(), port), serviceProbeTimeout)
+	probeContext, cancel := context.WithTimeout(context.Background(), serviceProbeTimeout)
+	defer cancel()
+	connection, err := dialLoopbackTCP(probeContext, "tcp", net.JoinHostPort(target.Hostname(), port))
 	if err != nil {
 		return false
 	}

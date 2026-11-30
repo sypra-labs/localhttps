@@ -17,6 +17,10 @@ func respondError(w http.ResponseWriter, status int, operation string, err error
 		message = "forbidden"
 	case http.StatusNotFound:
 		message = "not found"
+	case http.StatusRequestEntityTooLarge:
+		message = "request too large"
+	case http.StatusServiceUnavailable:
+		message = "service unavailable"
 	case http.StatusBadGateway:
 		message = "upstream unavailable"
 	case http.StatusInternalServerError:

@@ -28,12 +28,19 @@ func saveRuntimeState(dataDir string, state runtimeState) error {
 func controlPortForData(dataDir string) int {
 	var state runtimeState
 	b, _, err := recoverConfigFile(runtimeStatePath(dataDir), func(content []byte) bool {
-		return json.Unmarshal(content, &state) == nil && state.ControlPort >= 1 && state.ControlPort <= 65535
+		return json.Unmarshal(content, &state) == nil && validRuntimeState(state)
 	})
-	if err != nil || b == nil || json.Unmarshal(b, &state) != nil || state.ControlPort < 1 || state.ControlPort > 65535 {
+	if err != nil || b == nil || json.Unmarshal(b, &state) != nil || !validRuntimeState(state) {
 		return controlPort
 	}
 	return state.ControlPort
+}
+
+func validRuntimeState(state runtimeState) bool {
+	if state.ControlPort < 1 || state.ControlPort > 65535 || state.PID < 1 {
+		return false
+	}
+	return state.Mode == "personal"
 }
 
 func removeRuntimeState(dataDir string) error {

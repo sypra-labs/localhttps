@@ -9,6 +9,16 @@ import (
 	"time"
 )
 
+func setDashboardSecurityHeaders(w http.ResponseWriter) {
+	headers := w.Header()
+	headers.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	headers.Set("X-Content-Type-Options", "nosniff")
+	headers.Set("X-Frame-Options", "DENY")
+	headers.Set("Referrer-Policy", "no-referrer")
+	headers.Set("Permissions-Policy", "camera=(), geolocation=(), microphone=()")
+	headers.Set("Cache-Control", "no-store")
+}
+
 func (g *gateway) dashboard(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		if err := r.ParseForm(); err != nil {

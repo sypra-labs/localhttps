@@ -34,6 +34,9 @@ func cliStart(args []string) error {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return err
 	}
+	if err := recoverLifecycleState(dataDir); err != nil {
+		return err
+	}
 	logFile, err := os.OpenFile(filepath.Join(dataDir, "localhttps.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -92,6 +95,40 @@ func cliStatus(args []string) error {
 func serviceRunning() (bool, error) {
 	info, err := serviceInfoRequest()
 	return err == nil && info.Status == "running", err
+}
+
+// recoverLifecycleState removes stale client-discovery records only after the
+// recorded control endpoint is confirmed unreachable. It never removes the
+// daemon lock; lock ownership remains the daemon's responsibility.
+func recoverLifecycleState(dataDir string) error {
+	if daemonControlHealthy(dataDir) {
+		return nil
+	}
+	return removeRuntimeState(dataDir)
+}
+
+func daemonControlHealthy(dataDir string) bool {
+	token, err := readOwnedFile(filepath.Join(dataDir, "control.token"), true)
+	if err != nil {
+		return false
+	}
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/lifecycle/status", controlPortForData(dataDir))
+	request, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return false
+	}
+	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	response, err := client.Do(request)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return false
+	}
+	var info serviceInfo
+	return json.NewDecoder(response.Body).Decode(&info) == nil && info.Status == "running"
 }
 
 func serviceInfoRequest() (serviceInfo, error) {

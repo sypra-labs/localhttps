@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -126,11 +127,61 @@ func validateUpstream(raw string) (*url.URL, error) {
 		return nil, errors.New("upstream must use http/https without credentials or a fragment")
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	ip := net.ParseIP(host)
-	if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+	if host != "localhost" && net.ParseIP(host) == nil {
 		return nil, errors.New("upstream must be localhost, 127.0.0.1, or ::1")
 	}
+	resolveContext, cancel := context.WithTimeout(context.Background(), proxyDialTimeout)
+	defer cancel()
+	if _, err := resolveLoopbackHost(resolveContext, host); err != nil {
+		return nil, fmt.Errorf("upstream address must resolve only to loopback: %w", err)
+	}
 	return u, nil
+}
+
+func resolveLoopbackHost(ctx context.Context, host string) ([]net.IP, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		if !ip.IsLoopback() {
+			return nil, errors.New("address is not loopback")
+		}
+		return []net.IP{ip}, nil
+	}
+	addresses, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil || len(addresses) == 0 {
+		if err == nil {
+			err = errors.New("no addresses found")
+		}
+		return nil, err
+	}
+	for _, address := range addresses {
+		if !address.IsLoopback() {
+			return nil, errors.New("hostname resolved to a non-loopback address")
+		}
+	}
+	return addresses, nil
+}
+
+// dialLoopbackTCP resolves a hostname immediately before every connection and
+// dials the vetted numeric address. This prevents a DNS change after route
+// creation from redirecting a proxy request off the local machine.
+func dialLoopbackTCP(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	addresses, err := resolveLoopbackHost(ctx, strings.TrimSuffix(strings.ToLower(host), "."))
+	if err != nil {
+		return nil, err
+	}
+	dialer := net.Dialer{Timeout: proxyDialTimeout, KeepAlive: 30 * time.Second}
+	var dialErr error
+	for _, candidate := range addresses {
+		connection, err := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.String(), port))
+		if err == nil {
+			return connection, nil
+		}
+		dialErr = err
+	}
+	return nil, dialErr
 }
 
 func (m *Manager) add(name, upstream string) (Route, error) {

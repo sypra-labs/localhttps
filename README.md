@@ -56,6 +56,10 @@ On macOS or Linux:
 
 `start` launches one background daemon for the current user and namespace. It writes logs to `localhttps.log` in LocalHTTPS's data directory. A lock prevents a second daemon from taking the same namespace.
 
+If a previous daemon crashed, `start` and `daemon` remove an unreachable stale
+runtime record before publishing a new one. They do not remove the daemon lock;
+lock ownership remains the protection against two daemons sharing a namespace.
+
 Check or stop it:
 
 ```sh
@@ -68,6 +72,12 @@ For foreground operation, use `localhttps daemon`. `localhttps serve` is an alia
 ### Ports
 
 The defaults are HTTPS on `443`, HTTP-to-HTTPS redirect on `80`, and the personal control listener on `49543`.
+
+HTTPS and control ports must be between `1` and `65535`. The HTTP redirect
+port may be `0` to disable it. Active TCP listeners may not share a port, so
+the HTTPS, enabled HTTP redirect, and personal control ports must be distinct.
+LocalHTTPS rejects invalid or overlapping listener configuration before it
+creates a daemon lock or opens any listener.
 
 If standard ports are unavailable, this works on every supported platform:
 
@@ -153,6 +163,12 @@ http+unix:///absolute/path/service.sock   (macOS and Linux only)
 
 TCP upstreams must be loopback addresses; LAN and public-IP TCP upstreams are rejected. Unix-socket upstreams may use any absolute socket path on macOS and Linux. In personal mode, the socket must be owned by the LocalHTTPS user; Linux system mode verifies the delegated user's socket ownership.
 
+For a TCP upstream, LocalHTTPS accepts only `localhost`, `127.0.0.1`, and
+`::1`. It verifies that every address returned for `localhost` is loopback when
+the route is created, then resolves and verifies it again immediately before
+each proxy connection. This prevents a changed resolver result from directing a
+request to a LAN or public address.
+
 ## Data locations
 
 Personal-mode data is stored below the operating system's user configuration directory in a `localhttps` folder:
@@ -165,6 +181,21 @@ Personal-mode data is stored below the operating system's user configuration dir
 
 The folder contains the route and delegate configuration, control token, logs, runtime state, socket directory on macOS/Linux, and PKI material. A named `LOCALHTTPS_NAMESPACE` is stored below `namespaces/NAME`. Linux system mode instead uses `/var/lib/localhttps` for private state and `/etc/localhttps/root-ca.crt` for its public root certificate.
 
+On macOS and Linux, LocalHTTPS enforces owner-only permissions for its data,
+PKI, and socket directories. CA private keys and the control token must be
+owner-readable only (`0600`); certificates may be readable but cannot be
+writable by group or other users. The daemon rejects symlinks, non-regular
+files, unexpected ownership, and unsafe modes for those private files. Windows
+uses the current user's configuration directory ACL and likewise rejects
+symlink/non-regular private-file paths; portable Go does not expose a complete
+Windows ACL inspection API.
+
+CA certificate and key files are staged in the same private directory, synced,
+and atomically renamed into place. An interrupted certificate write therefore
+leaves either the previous complete file or the new complete file, never a
+partially written file. Existing incomplete or mismatched CA material is
+reported as invalid rather than being trusted.
+
 ### Interface modes
 
 ```sh
@@ -176,6 +207,52 @@ localhttps start --mode ui             # dashboard; CLI route-management endpoin
 `status` and `stop` remain available in personal CLI and UI modes. UI mode does not accept CLI route-management operations such as `expose` or `remove`.
 
 The dashboard has forms for route creation/removal, TCP lease announcements, delegate creation/revocation, certificate diagnostics, trust installation, issuer renewal, root rotation, CA removal, and daemon shutdown. Root rotation requires typing `ROTATE`; CA removal requires typing `REMOVE` and stops the daemon after removing CA files. A dashboard cannot initialize or start a daemon that is not running, so use the CLI for `cert init` and `start`.
+
+The local control APIs accept one JSON object of at most 64 KiB. Unknown
+fields, malformed JSON, and trailing values are rejected. CLI commands use the
+same API and already send compatible requests.
+
+## Proxy and dashboard limits
+
+Each gateway allows at most 128 in-flight proxied requests. A request body is
+limited to 32 MiB, an upstream response header block to 64 KiB, and each
+upstream authority to 32 concurrent connections. The daemon also limits
+incoming HTTP headers to 64 KiB and applies read, header, and idle timeouts to
+all TCP and Unix-socket HTTP servers. Limit rejections use generic `413` or
+`503` responses and log the internal reason.
+
+The personal dashboard sends `Content-Security-Policy`, `X-Content-Type-Options`,
+`X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, and `Cache-Control:
+no-store` headers. Its policy permits only same-origin form submissions and the
+inline stylesheet required by the built-in UI.
+
+## Verification and dependency scanning
+
+The standard test suite includes loopback gateway integration coverage on
+Windows, macOS, and Linux. Run the race-enabled suite locally with:
+
+```sh
+go test -race ./...
+```
+
+Fuzz the URL and JSON request parsers for a bounded interval with:
+
+```sh
+go test -fuzz=FuzzValidateUpstream -fuzztime=30s .
+go test -fuzz=FuzzControlJSON -fuzztime=30s .
+```
+
+Dependency integrity and vulnerability checks are available as root-level
+scripts. They use the Go vulnerability database at scan time and do not add a
+runtime dependency:
+
+```powershell
+.\security-scan.ps1
+```
+
+```sh
+sh security-scan.sh
+```
 
 ## Unix sockets on macOS and Linux
 

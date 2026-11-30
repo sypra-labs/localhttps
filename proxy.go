@@ -17,11 +17,15 @@ import (
 )
 
 const (
-	proxyDialTimeout           = 5 * time.Second
-	proxyTLSHandshakeTimeout   = 5 * time.Second
-	proxyResponseHeaderTimeout = 20 * time.Second
-	proxyIdleConnectionTimeout = 90 * time.Second
-	proxyCacheIdleTTL          = 5 * time.Minute
+	proxyDialTimeout            = 5 * time.Second
+	proxyTLSHandshakeTimeout    = 5 * time.Second
+	proxyResponseHeaderTimeout  = 20 * time.Second
+	proxyIdleConnectionTimeout  = 90 * time.Second
+	proxyCacheIdleTTL           = 5 * time.Minute
+	proxyMaxRequestBody         = 32 << 20
+	proxyMaxConcurrentRequests  = 128
+	proxyMaxResponseHeaderBytes = 64 << 10
+	proxyMaxConnsPerHost        = 32
 )
 
 func hostWithoutPort(host string) string {
@@ -56,7 +60,26 @@ type gateway struct {
 	health           *daemonHealth
 	proxies          *proxyManager
 	proxyMu          sync.Mutex
+	requestMu        sync.Mutex
+	proxyRequests    chan struct{}
 }
+
+func (g *gateway) acquireProxyRequest() bool {
+	g.requestMu.Lock()
+	if g.proxyRequests == nil {
+		g.proxyRequests = make(chan struct{}, proxyMaxConcurrentRequests)
+	}
+	requests := g.proxyRequests
+	g.requestMu.Unlock()
+	select {
+	case requests <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *gateway) releaseProxyRequest() { <-g.proxyRequests }
 
 func (g *gateway) certificateFor(host string) (*tls.Certificate, error) {
 	g.caMu.RLock()
@@ -173,6 +196,11 @@ func (m *proxyManager) proxyFor(route Route) (*httputil.ReverseProxy, error) {
 			}
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				respondError(rw, http.StatusRequestEntityTooLarge, "proxy request body", err)
+				return
+			}
 			respondError(rw, http.StatusBadGateway, "proxy "+route.Name, err)
 		},
 	}
@@ -182,12 +210,14 @@ func (m *proxyManager) proxyFor(route Route) (*httputil.ReverseProxy, error) {
 
 func configuredProxyTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{Timeout: proxyDialTimeout, KeepAlive: 30 * time.Second}).DialContext
+	transport.DialContext = dialLoopbackTCP
 	transport.TLSHandshakeTimeout = proxyTLSHandshakeTimeout
 	transport.ResponseHeaderTimeout = proxyResponseHeaderTimeout
 	transport.IdleConnTimeout = proxyIdleConnectionTimeout
 	transport.MaxIdleConns = 100
 	transport.MaxIdleConnsPerHost = 10
+	transport.MaxConnsPerHost = proxyMaxConnsPerHost
+	transport.MaxResponseHeaderBytes = proxyMaxResponseHeaderBytes
 	return transport
 }
 
@@ -235,6 +265,7 @@ func (m *proxyManager) watch(ctx context.Context) {
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := hostWithoutPort(r.Host)
 	if host == dashboardHost {
+		setDashboardSecurityHeaders(w)
 		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			health := g.health
 			if health == nil {
@@ -260,6 +291,18 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "resolve route "+host, errors.New("no route mapping"))
 		return
 	}
+	if r.ContentLength > proxyMaxRequestBody {
+		respondError(w, http.StatusRequestEntityTooLarge, "proxy request body", errors.New("content length exceeds proxy limit"))
+		return
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, proxyMaxRequestBody)
+	}
+	if !g.acquireProxyRequest() {
+		respondError(w, http.StatusServiceUnavailable, "proxy concurrency limit", errors.New("proxy request limit reached"))
+		return
+	}
+	defer g.releaseProxyRequest()
 	proxy, err := g.proxyManager().proxyFor(route)
 	if err != nil {
 		respondError(w, http.StatusBadGateway, "configure proxy for "+route.Name, err)

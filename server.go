@@ -25,6 +25,28 @@ func normalizeMode(mode string) (string, error) {
 	}
 }
 
+func validateListenerConfiguration(httpsPort, httpPort, controlPort int, systemMode bool) error {
+	if httpsPort < 1 || httpsPort > 65535 {
+		return errors.New("port must be between 1 and 65535")
+	}
+	if httpPort < 0 || httpPort > 65535 {
+		return errors.New("http-port must be between 0 and 65535")
+	}
+	if controlPort < 1 || controlPort > 65535 {
+		return errors.New("control-port must be between 1 and 65535")
+	}
+	if httpPort != 0 && httpPort == httpsPort {
+		return errors.New("http-port must differ from port")
+	}
+	if !systemMode && controlPort == httpsPort {
+		return errors.New("control-port must differ from port")
+	}
+	if !systemMode && httpPort != 0 && controlPort == httpPort {
+		return errors.New("control-port must differ from http-port")
+	}
+	return nil
+}
+
 func runDaemon(args []string) error {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	port := fs.Int("port", defaultPort, "local HTTPS port")
@@ -34,12 +56,12 @@ func runDaemon(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return errors.New("daemon does not accept positional arguments")
+	}
 	runMode, err := normalizeMode(*mode)
 	if err != nil {
 		return err
-	}
-	if *httpPort < 0 || *httpPort > 65535 {
-		return errors.New("http-port must be between 0 and 65535")
 	}
 	serviceMode := runMode
 	interfaceMode := "both"
@@ -53,6 +75,9 @@ func runDaemon(args []string) error {
 		// are deliberately not exposed by this privileged gateway.
 		interfaceMode = "system"
 	}
+	if err := validateListenerConfiguration(*port, *httpPort, *apiPort, serviceMode == "system"); err != nil {
+		return err
+	}
 	if serviceMode == "system" {
 		if err := validateSystemMode(); err != nil {
 			return err
@@ -63,6 +88,9 @@ func runDaemon(args []string) error {
 		dataDir, err = systemDataDirectory()
 	}
 	if err != nil {
+		return err
+	}
+	if err := recoverLifecycleState(dataDir); err != nil {
 		return err
 	}
 	lock, err := acquireDaemonLock(dataDir)
@@ -123,7 +151,7 @@ func runDaemon(args []string) error {
 		if err != nil {
 			return err
 		}
-		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, TLSConfig: config}
+		srv := &http.Server{Handler: handler, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10, TLSConfig: config}
 		servers = append(servers, srv)
 		go func() {
 			if config != nil {
@@ -153,7 +181,7 @@ func runDaemon(args []string) error {
 		if routerListener, cleanupRouterSocket, supported, err := openUnixRouterSocket(dataDir); err != nil {
 			return fmt.Errorf("open personal router socket: %w", err)
 		} else if supported {
-			routerServer := &http.Server{Handler: gateway, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+			routerServer := &http.Server{Handler: gateway, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 			servers = append(servers, routerServer)
 			defer cleanupRouterSocket()
 			go func() { _ = routerServer.Serve(routerListener) }()
@@ -166,7 +194,7 @@ func runDaemon(args []string) error {
 		if unixListener, cleanupUnixSocket, supported, err := openUnixControlSocket(dataDir); err != nil {
 			return fmt.Errorf("open Unix control socket: %w", err)
 		} else if supported {
-			unixServer := &http.Server{Handler: control, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+			unixServer := &http.Server{Handler: control, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 			servers = append(servers, unixServer)
 			defer cleanupUnixSocket()
 			go func() { _ = unixServer.Serve(unixListener) }()
@@ -187,7 +215,7 @@ func runDaemon(args []string) error {
 		if !supported {
 			return errors.New("system control socket is unavailable on this platform")
 		}
-		systemServer := &http.Server{Handler: systemControlHandler(systemRegistry), ConnContext: systemConnContext, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+		systemServer := &http.Server{Handler: systemControlHandler(systemRegistry), ConnContext: systemConnContext, ReadTimeout: 30 * time.Second, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 		servers = append(servers, systemServer)
 		defer cleanupSystemSocket()
 		go func() { _ = systemServer.Serve(listener) }()

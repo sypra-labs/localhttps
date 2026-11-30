@@ -22,7 +22,10 @@ func randomToken() (string, error) {
 
 func ensureToken(dataDir string) (string, error) {
 	p := filepath.Join(dataDir, "control.token")
-	b, err := os.ReadFile(p)
+	if err := ensurePrivateDirectory(dataDir); err != nil {
+		return "", err
+	}
+	b, err := readOwnedFile(p, true)
 	if err == nil {
 		return strings.TrimSpace(string(b)), nil
 	}
@@ -33,7 +36,7 @@ func ensureToken(dataDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(p, []byte(t+"\n"), 0600); err != nil {
+	if err := writeOwnedFile(p, []byte(t+"\n"), 0600, true); err != nil {
 		return "", err
 	}
 	return t, nil
@@ -71,7 +74,7 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 			var request struct {
 				Name string `json:"name"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			if err := decodeControlJSON(w, r, &request); err != nil {
 				respondError(w, http.StatusBadRequest, "decode delegate creation", err)
 				return
 			}
@@ -99,7 +102,7 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 				Upstream     string `json:"upstream"`
 				LeaseSeconds int    `json:"leaseSeconds"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			if err := decodeControlJSON(w, r, &request); err != nil {
 				respondError(w, http.StatusBadRequest, "decode service announcement", err)
 				return
 			}
@@ -121,7 +124,7 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 				Upstream string `json:"upstream"`
 				CleanURL bool   `json:"cleanURL"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			if err := decodeControlJSON(w, r, &request); err != nil {
 				respondError(w, http.StatusBadRequest, "decode route creation", err)
 				return
 			}

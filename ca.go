@@ -35,16 +35,16 @@ func pemEncode(typ string, b []byte) []byte {
 
 func loadOrCreateCA(dataDir string) (*CA, error) {
 	issuerDir := filepath.Join(dataDir, "pki")
-	if err := os.MkdirAll(issuerDir, 0700); err != nil {
+	if err := ensurePrivateDirectory(issuerDir); err != nil {
 		return nil, err
 	}
 	rootDir := rootCADirectory(dataDir)
-	if err := os.MkdirAll(rootDir, 0700); err != nil {
+	if err := ensurePrivateDirectory(rootDir); err != nil {
 		return nil, err
 	}
 	certPath, keyPath := filepath.Join(rootDir, "root-ca.crt"), filepath.Join(rootDir, "root-ca.key")
-	certPEM, certErr := os.ReadFile(certPath)
-	keyPEM, keyErr := os.ReadFile(keyPath)
+	certPEM, certErr := readOwnedFile(certPath, false)
+	keyPEM, keyErr := readOwnedFile(keyPath, true)
 	if certErr == nil && keyErr == nil {
 		block, _ := pem.Decode(certPEM)
 		if block == nil {
@@ -92,14 +92,14 @@ func loadOrCreateCA(dataDir string) (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(certPath, pemEncode("CERTIFICATE", der), 0644); err != nil {
+	if err := writeOwnedFile(certPath, pemEncode("CERTIFICATE", der), 0644, false); err != nil {
 		return nil, err
 	}
 	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(keyPath, pemEncode("PRIVATE KEY", keyDER), 0600); err != nil {
+	if err := writeOwnedFile(keyPath, pemEncode("PRIVATE KEY", keyDER), 0600, true); err != nil {
 		return nil, err
 	}
 	cert, err := x509.ParseCertificate(der)
@@ -124,8 +124,8 @@ func rootCADirectory(dataDir string) string {
 func (ca *CA) loadOrCreateIssuer() error {
 	certPath := filepath.Join(ca.dir, "issuer-ca.crt")
 	keyPath := filepath.Join(ca.dir, "issuer-ca.key")
-	certPEM, certErr := os.ReadFile(certPath)
-	keyPEM, keyErr := os.ReadFile(keyPath)
+	certPEM, certErr := readOwnedFile(certPath, false)
+	keyPEM, keyErr := readOwnedFile(keyPath, true)
 	if certErr == nil && keyErr == nil {
 		certBlock, _ := pem.Decode(certPEM)
 		keyBlock, _ := pem.Decode(keyPEM)
@@ -186,14 +186,14 @@ func (ca *CA) renewIssuer() error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(certPath, pemEncode("CERTIFICATE", der), 0644); err != nil {
+	if err := writeOwnedFile(certPath, pemEncode("CERTIFICATE", der), 0644, false); err != nil {
 		return err
 	}
 	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(keyPath, pemEncode("PRIVATE KEY", keyDER), 0600); err != nil {
+	if err := writeOwnedFile(keyPath, pemEncode("PRIVATE KEY", keyDER), 0600, true); err != nil {
 		return err
 	}
 	cert, err := x509.ParseCertificate(der)
@@ -213,9 +213,14 @@ func (ca *CA) certificateFor(host string) (*tls.Certificate, error) {
 		return nil, errors.New("unrecognized local hostname")
 	}
 	certPath, keyPath := filepath.Join(ca.dir, safeCertificateName(host)+".crt"), filepath.Join(ca.dir, safeCertificateName(host)+".key")
-	if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil && len(cert.Certificate) > 0 {
-		if parsed, parseErr := x509.ParseCertificate(cert.Certificate[0]); parseErr == nil && parsed.CheckSignatureFrom(ca.issuerCert) == nil && parsed.VerifyHostname(host) == nil && time.Until(parsed.NotAfter) > leafRenewalWindow {
-			return &cert, nil
+	if err := verifyOwnedFile(certPath, false); err == nil {
+		if err := verifyOwnedFile(keyPath, true); err != nil {
+			return nil, err
+		}
+		if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil && len(cert.Certificate) > 0 {
+			if parsed, parseErr := x509.ParseCertificate(cert.Certificate[0]); parseErr == nil && parsed.CheckSignatureFrom(ca.issuerCert) == nil && parsed.VerifyHostname(host) == nil && time.Until(parsed.NotAfter) > leafRenewalWindow {
+				return &cert, nil
+			}
 		}
 	}
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -246,10 +251,10 @@ func (ca *CA) certificateFor(host string) (*tls.Certificate, error) {
 	}
 	chain := append(pemEncode("CERTIFICATE", der), pemEncode("CERTIFICATE", ca.issuerCert.Raw)...)
 	chain = append(chain, pemEncode("CERTIFICATE", ca.cert.Raw)...)
-	if err := os.WriteFile(certPath, chain, 0644); err != nil {
+	if err := writeOwnedFile(certPath, chain, 0644, false); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(keyPath, pemEncode("PRIVATE KEY", keyDER), 0600); err != nil {
+	if err := writeOwnedFile(keyPath, pemEncode("PRIVATE KEY", keyDER), 0600, true); err != nil {
 		return nil, err
 	}
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)

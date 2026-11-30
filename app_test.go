@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -46,6 +48,24 @@ func TestValidateUpstream(t *testing.T) {
 		}
 	} else if _, err := validateUpstream("http+unix:///tmp/localhttps.sock"); err != nil {
 		t.Fatalf("expected an absolute Unix-socket upstream to be valid: %v", err)
+	}
+}
+
+func TestValidateListenerConfiguration(t *testing.T) {
+	if err := validateListenerConfiguration(443, 80, 49543, false); err != nil {
+		t.Fatalf("valid listener configuration: %v", err)
+	}
+	for _, configuration := range [][4]int{
+		{0, 80, 49543, 0},
+		{443, -1, 49543, 0},
+		{443, 80, 0, 0},
+		{443, 443, 49543, 0},
+		{443, 80, 443, 0},
+		{443, 80, 80, 0},
+	} {
+		if err := validateListenerConfiguration(configuration[0], configuration[1], configuration[2], configuration[3] != 0); err == nil {
+			t.Fatalf("invalid listener configuration was accepted: %v", configuration)
+		}
 	}
 }
 
@@ -92,6 +112,80 @@ func TestControlErrorsDoNotDiscloseValidationDetails(t *testing.T) {
 	}
 	if got, want := response.Body.String(), "request could not be completed\n"; got != want {
 		t.Fatalf("response = %q, want generic error", got)
+	}
+}
+
+func TestControlAPIRejectsUnknownAndTrailingJSON(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := controlHandler(manager, "test-token", true, lifecycleControl{})
+	for name, body := range map[string]string{
+		"unknown field":  `{"name":"api","upstream":"http://127.0.0.1:3000","unexpected":true}`,
+		"trailing value": `{"name":"api","upstream":"http://127.0.0.1:3000"} {}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/v1/routes", strings.NewReader(body))
+			request.Header.Set("Authorization", "Bearer test-token")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+			}
+			if got, want := response.Body.String(), "request could not be completed\n"; got != want {
+				t.Fatalf("response = %q, want generic error", got)
+			}
+		})
+	}
+	if _, ok := manager.route("api"); ok {
+		t.Fatal("invalid control requests created a route")
+	}
+}
+
+func TestTokenAndCAKeyRequirePrivatePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ACL inspection is not exposed by the portable Go API")
+	}
+	directory := t.TempDir()
+	if _, err := ensureToken(directory); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(directory, "control.token")
+	if err := os.Chmod(tokenPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureToken(directory); err == nil {
+		t.Fatal("group-readable control token was accepted")
+	}
+
+	caDirectory := t.TempDir()
+	if _, err := loadOrCreateCA(caDirectory); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(rootCADirectory(caDirectory), "root-ca.key")
+	if err := os.Chmod(keyPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateCA(caDirectory); err == nil {
+		t.Fatal("group-readable CA key was accepted")
+	}
+}
+
+func TestTokenFileRejectsSymlinkReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink ownership semantics are platform-specific")
+	}
+	directory := t.TempDir()
+	target := filepath.Join(directory, "target")
+	if err := os.WriteFile(target, []byte("not-a-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(directory, "control.token")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureToken(directory); err == nil {
+		t.Fatal("control token symlink was accepted")
 	}
 }
 
@@ -415,6 +509,44 @@ func TestUnixSocketDiscoveryDoesNotCacheRoute(t *testing.T) {
 	}
 }
 
+func TestProxyRejectsSocketPathReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix sockets are unavailable on Windows")
+	}
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(socketDirectory(manager.dataDir), "api.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, ok := socketRoute(manager.dataDir, "api")
+	if !ok {
+		t.Fatal("socket route was not discovered")
+	}
+	proxy, err := newProxyManager().proxyFor(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "http://api.localhost/", nil)
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadGateway)
+	}
+	if got, want := response.Body.String(), "upstream unavailable\n"; got != want {
+		t.Fatalf("response = %q, want generic error", got)
+	}
+}
+
 func TestNamespaceDirectoriesAreIsolated(t *testing.T) {
 	base := t.TempDir()
 	if got, want := dataDirectoryFor(base, "default"), filepath.Join(base, "localhttps"); got != want {
@@ -427,7 +559,7 @@ func TestNamespaceDirectoriesAreIsolated(t *testing.T) {
 
 func TestRuntimeStateStoresControlPort(t *testing.T) {
 	dataDir := t.TempDir()
-	if err := saveRuntimeState(dataDir, runtimeState{ControlPort: 49544}); err != nil {
+	if err := saveRuntimeState(dataDir, runtimeState{ControlPort: 49544, PID: 7, Mode: "personal"}); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := controlPortForData(dataDir), 49544; got != want {
@@ -545,9 +677,41 @@ func TestProxyManagerConfiguresTimeoutsAndCleansIdleEntries(t *testing.T) {
 	if transport.ResponseHeaderTimeout != proxyResponseHeaderTimeout || transport.TLSHandshakeTimeout != proxyTLSHandshakeTimeout {
 		t.Fatalf("unexpected proxy timeouts: header=%s TLS=%s", transport.ResponseHeaderTimeout, transport.TLSHandshakeTimeout)
 	}
+	if transport.MaxConnsPerHost != proxyMaxConnsPerHost || transport.MaxResponseHeaderBytes != proxyMaxResponseHeaderBytes {
+		t.Fatalf("unexpected proxy limits: connections=%d responseHeaders=%d", transport.MaxConnsPerHost, transport.MaxResponseHeaderBytes)
+	}
 	manager.cleanup(entry.lastUsed.Add(proxyCacheIdleTTL + time.Second))
 	if len(manager.proxies) != 0 {
 		t.Fatal("idle proxy cache entry was not removed")
+	}
+}
+
+func TestProxyRejectsOversizedAndConcurrentRequests(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.add("api", "http://127.0.0.1:3000"); err != nil {
+		t.Fatal(err)
+	}
+	gateway := &gateway{manager: manager}
+	overLimit := httptest.NewRequest(http.MethodPost, "https://api.localhost/", nil)
+	overLimit.Host = "api.localhost"
+	overLimit.ContentLength = proxyMaxRequestBody + 1
+	overLimitResponse := httptest.NewRecorder()
+	gateway.ServeHTTP(overLimitResponse, overLimit)
+	if overLimitResponse.Code != http.StatusRequestEntityTooLarge || overLimitResponse.Body.String() != "request too large\n" {
+		t.Fatalf("oversized response = %d %q", overLimitResponse.Code, overLimitResponse.Body.String())
+	}
+
+	gateway.proxyRequests = make(chan struct{}, 1)
+	gateway.proxyRequests <- struct{}{}
+	busy := httptest.NewRequest(http.MethodGet, "https://api.localhost/", nil)
+	busy.Host = "api.localhost"
+	busyResponse := httptest.NewRecorder()
+	gateway.ServeHTTP(busyResponse, busy)
+	if busyResponse.Code != http.StatusServiceUnavailable || busyResponse.Body.String() != "service unavailable\n" {
+		t.Fatalf("busy response = %d %q", busyResponse.Code, busyResponse.Body.String())
 	}
 }
 
@@ -574,6 +738,56 @@ func TestRouteConfigurationRecoversFromBackup(t *testing.T) {
 	}
 }
 
+func TestConcurrentRouteChangesPersist(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 24
+	var additions sync.WaitGroup
+	errors := make(chan error, count)
+	for i := 0; i < count; i++ {
+		additions.Add(1)
+		go func(i int) {
+			defer additions.Done()
+			_, err := manager.add(fmt.Sprintf("app-%d", i), "http://127.0.0.1:3000")
+			errors <- err
+		}(i)
+	}
+	additions.Wait()
+	close(errors)
+	for err := range errors {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(manager.routes()); got != count {
+		t.Fatalf("route count = %d, want %d", got, count)
+	}
+
+	var removals sync.WaitGroup
+	for i := 0; i < count; i++ {
+		removals.Add(1)
+		go func(i int) {
+			defer removals.Done()
+			if err := manager.remove(fmt.Sprintf("app-%d", i)); err != nil {
+				t.Errorf("remove app-%d: %v", i, err)
+			}
+		}(i)
+	}
+	removals.Wait()
+	if got := len(manager.routes()); got != 0 {
+		t.Fatalf("route count after removal = %d, want 0", got)
+	}
+	reloaded, err := newManager(manager.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(reloaded.routes()); got != 0 {
+		t.Fatalf("persisted route count = %d, want 0", got)
+	}
+}
+
 func TestRuntimeStateRecoversTemporaryWrite(t *testing.T) {
 	directory := t.TempDir()
 	if err := os.WriteFile(runtimeStatePath(directory)+".tmp", []byte(`{"controlPort":49544,"pid":7,"mode":"personal"}`), 0600); err != nil {
@@ -584,6 +798,19 @@ func TestRuntimeStateRecoversTemporaryWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(runtimeStatePath(directory)); err != nil {
 		t.Fatalf("runtime state was not restored: %v", err)
+	}
+}
+
+func TestLifecycleRecoveryRemovesUnreachableRuntimeState(t *testing.T) {
+	directory := t.TempDir()
+	if err := saveRuntimeState(directory, runtimeState{ControlPort: 65534, PID: 42, Mode: "personal"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverLifecycleState(directory); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(runtimeStatePath(directory)); !os.IsNotExist(err) {
+		t.Fatalf("stale runtime state still exists: %v", err)
 	}
 }
 
@@ -831,6 +1058,25 @@ func TestExplicitCAInitializationAndRemoval(t *testing.T) {
 	}
 }
 
+func TestCertificateWritesLeaveNoTemporaryFiles(t *testing.T) {
+	ca, err := loadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ca.certificateFor("api.localhost"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(ca.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp-") {
+			t.Fatalf("temporary certificate file remains: %s", entry.Name())
+		}
+	}
+}
+
 func TestSystemRegistryExcludesPersonalSources(t *testing.T) {
 	manager, err := newManager(t.TempDir())
 	if err != nil {
@@ -971,6 +1217,71 @@ func TestDashboardRendersOperationalControls(t *testing.T) {
 	if strings.Contains(body, "%!s") {
 		t.Fatalf("dashboard format failure: %s", body)
 	}
+	for key, want := range map[string]string{
+		"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+		"X-Content-Type-Options":  "nosniff",
+		"X-Frame-Options":         "DENY",
+		"Referrer-Policy":         "no-referrer",
+		"Cache-Control":           "no-store",
+	} {
+		if got := response.Header().Get(key); got != want {
+			t.Errorf("dashboard %s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestCrossPlatformLoopbackGatewayIntegration(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "api.localhost" {
+			t.Errorf("upstream Host = %q, want api.localhost", r.Host)
+		}
+		_, _ = io.WriteString(w, "integrated")
+	}))
+	defer upstream.Close()
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.add("api", upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	proxyResponse := httptest.NewRecorder()
+	proxyRequest := httptest.NewRequest(http.MethodGet, "https://api.localhost/status", nil)
+	proxyRequest.Host = "api.localhost"
+	(&gateway{manager: manager}).ServeHTTP(proxyResponse, proxyRequest)
+	if proxyResponse.Code != http.StatusOK || proxyResponse.Body.String() != "integrated" {
+		t.Fatalf("gateway response = %d %q", proxyResponse.Code, proxyResponse.Body.String())
+	}
+	redirectResponse := httptest.NewRecorder()
+	redirectRequest := httptest.NewRequest(http.MethodGet, "http://api.localhost/status?ready=1", nil)
+	redirectRequest.Host = "api.localhost"
+	httpsRedirectHandler(8443).ServeHTTP(redirectResponse, redirectRequest)
+	if got, want := redirectResponse.Header().Get("Location"), "https://api.localhost:8443/status?ready=1"; got != want {
+		t.Fatalf("redirect location = %q, want %q", got, want)
+	}
+}
+
+func FuzzValidateUpstream(f *testing.F) {
+	for _, seed := range []string{"http://127.0.0.1:3000", "https://localhost:8443", "http+unix:///tmp/api.sock", "https://example.com", ""} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		_, _ = validateUpstream(raw)
+	})
+}
+
+func FuzzControlJSON(f *testing.F) {
+	f.Add(`{"name":"api","upstream":"http://127.0.0.1:3000"}`)
+	f.Add(`{"name":true}`)
+	f.Add(`{}`)
+	f.Fuzz(func(t *testing.T, body string) {
+		request := httptest.NewRequest(http.MethodPost, "/v1/routes", strings.NewReader(body))
+		response := httptest.NewRecorder()
+		var destination struct {
+			Name string `json:"name"`
+		}
+		_ = decodeControlJSON(response, request, &destination)
+	})
 }
 
 func TestDelegateCanManageRoutesButNotLifecycle(t *testing.T) {
