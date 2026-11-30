@@ -19,7 +19,7 @@ const staleDaemonLockAge = 30 * time.Second
 type daemonLock struct{ path string }
 
 func acquireDaemonLock(dataDir string) (*daemonLock, error) {
-	if err := os.MkdirAll(dataDir, 0700); err != nil {
+	if err := ensurePrivateDirectory(dataDir); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(dataDir, daemonLockName)

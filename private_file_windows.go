@@ -11,7 +11,19 @@ import (
 // Windows user configuration directories inherit the current user's ACL. Go's
 // portable API cannot inspect those ACLs, but it still rejects links and forces
 // restrictive creation modes where the filesystem supports them.
-func ensurePrivateDirectory(path string) error { return os.MkdirAll(path, 0700) }
+func ensurePrivateDirectory(path string) error {
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("LocalHTTPS private directory must be a real directory")
+	}
+	return nil
+}
 
 func verifyOwnedFile(path string, _ bool) error {
 	info, err := os.Lstat(path)

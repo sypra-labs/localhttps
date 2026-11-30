@@ -11,7 +11,7 @@ import (
 // interrupted write or damaged primary file is found, it restores the newest
 // usable temporary or backup copy and preserves the bad primary for diagnosis.
 func recoverConfigFile(path string, valid func([]byte) bool) ([]byte, bool, error) {
-	primary, err := os.ReadFile(path)
+	primary, err := readOwnedFile(path, true)
 	if err == nil && valid(primary) {
 		return primary, false, nil
 	}
@@ -20,7 +20,7 @@ func recoverConfigFile(path string, valid func([]byte) bool) ([]byte, bool, erro
 	}
 	primaryExists := err == nil
 	for _, candidate := range []string{path + ".tmp", path + ".bak"} {
-		content, readErr := os.ReadFile(candidate)
+		content, readErr := readOwnedFile(candidate, true)
 		if errors.Is(readErr, os.ErrNotExist) {
 			continue
 		}
@@ -56,16 +56,15 @@ func recoverConfigFile(path string, valid func([]byte) bool) ([]byte, bool, erro
 // writeConfigFile creates a last-known-good backup before atomically replacing
 // the primary configuration. All configuration files remain owner-readable.
 func writeConfigFile(path string, content []byte) error {
-	if previous, err := os.ReadFile(path); err == nil {
-		if err := os.WriteFile(path+".bak", previous, 0600); err != nil {
+	if err := ensurePrivateDirectory(filepath.Dir(path)); err != nil {
+		return err
+	}
+	if previous, err := readOwnedFile(path, true); err == nil {
+		if err := writeOwnedFile(path+".bak", previous, 0600, true); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	temporary := filepath.Clean(path) + ".tmp"
-	if err := os.WriteFile(temporary, content, 0600); err != nil {
-		return err
-	}
-	return os.Rename(temporary, path)
+	return writeOwnedFile(path, content, 0600, true)
 }

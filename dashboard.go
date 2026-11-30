@@ -3,11 +3,14 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const dashboardMaxRequestBody = 64 << 10
 
 func setDashboardSecurityHeaders(w http.ResponseWriter) {
 	headers := w.Header()
@@ -19,8 +22,19 @@ func setDashboardSecurityHeaders(w http.ResponseWriter) {
 	headers.Set("Cache-Control", "no-store")
 }
 
+func validDashboardOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	parsed, err := url.Parse(origin)
+	return err == nil && parsed.Scheme == "https" && parsed.Host == r.Host && parsed.User == nil && parsed.Path == "" && parsed.RawQuery == "" && parsed.Fragment == "" && hostWithoutPort(parsed.Host) == dashboardHost
+}
+
 func (g *gateway) dashboard(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
+		if !validDashboardOrigin(r) {
+			respondError(w, http.StatusForbidden, "validate dashboard origin", nil)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, dashboardMaxRequestBody)
 		if err := r.ParseForm(); err != nil {
 			respondError(w, http.StatusBadRequest, "parse dashboard form", err)
 			return

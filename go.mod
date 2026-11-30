@@ -1,3 +1,3 @@
-module github.com/localhttps/localhttps
+module github.com/sypra-labs/localhttps
 
 go 1.24

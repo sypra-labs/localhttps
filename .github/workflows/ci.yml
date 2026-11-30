@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          check-latest: true
+      - name: Verify modules
+        run: go mod verify
+      - name: Vet
+        run: go vet ./...
+      - name: Race-enabled tests
+        run: go test -race ./...
+      - name: Build
+        run: go build ./...
+
+  fuzz-and-vulnerability-scan:
+    name: Fuzz and vulnerability scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          check-latest: true
+      - name: Verify modules
+        run: go mod verify
+      - name: Fuzz upstream validation
+        run: go test -fuzz=FuzzValidateUpstream -fuzztime=15s .
+      - name: Fuzz control JSON parsing
+        run: go test -fuzz=FuzzControlJSON -fuzztime=15s .
+      - name: Scan dependencies
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

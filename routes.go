@@ -40,7 +40,7 @@ type Manager struct {
 }
 
 func newManager(dataDir string) (*Manager, error) {
-	if err := os.MkdirAll(dataDir, 0700); err != nil {
+	if err := ensurePrivateDirectory(dataDir); err != nil {
 		return nil, err
 	}
 	m := &Manager{dataDir: dataDir, state: persistedState{Routes: map[string]Route{}}, services: map[string]discoveredService{}, delegates: map[string]delegate{}}
@@ -106,7 +106,17 @@ func validHostnamePrefix(prefix string) bool {
 	return true
 }
 
+type ipLookup func(context.Context, string) ([]net.IP, error)
+
+func defaultIPLookup(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
 func validateUpstream(raw string) (*url.URL, error) {
+	return validateUpstreamWithLookup(raw, defaultIPLookup)
+}
+
+func validateUpstreamWithLookup(raw string, lookup ipLookup) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" {
 		return nil, errors.New("upstream must be an http://, https://, or http+unix:///absolute/path.sock URL")
@@ -132,20 +142,24 @@ func validateUpstream(raw string) (*url.URL, error) {
 	}
 	resolveContext, cancel := context.WithTimeout(context.Background(), proxyDialTimeout)
 	defer cancel()
-	if _, err := resolveLoopbackHost(resolveContext, host); err != nil {
+	if _, err := resolveLoopbackHostWithLookup(resolveContext, host, lookup); err != nil {
 		return nil, fmt.Errorf("upstream address must resolve only to loopback: %w", err)
 	}
 	return u, nil
 }
 
 func resolveLoopbackHost(ctx context.Context, host string) ([]net.IP, error) {
+	return resolveLoopbackHostWithLookup(ctx, host, defaultIPLookup)
+}
+
+func resolveLoopbackHostWithLookup(ctx context.Context, host string, lookup ipLookup) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		if !ip.IsLoopback() {
 			return nil, errors.New("address is not loopback")
 		}
 		return []net.IP{ip}, nil
 	}
-	addresses, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	addresses, err := lookup(ctx, host)
 	if err != nil || len(addresses) == 0 {
 		if err == nil {
 			err = errors.New("no addresses found")
@@ -164,11 +178,15 @@ func resolveLoopbackHost(ctx context.Context, host string) ([]net.IP, error) {
 // dials the vetted numeric address. This prevents a DNS change after route
 // creation from redirecting a proxy request off the local machine.
 func dialLoopbackTCP(ctx context.Context, network, address string) (net.Conn, error) {
+	return dialLoopbackTCPWithLookup(ctx, network, address, defaultIPLookup)
+}
+
+func dialLoopbackTCPWithLookup(ctx context.Context, network, address string, lookup ipLookup) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
 	}
-	addresses, err := resolveLoopbackHost(ctx, strings.TrimSuffix(strings.ToLower(host), "."))
+	addresses, err := resolveLoopbackHostWithLookup(ctx, strings.TrimSuffix(strings.ToLower(host), "."), lookup)
 	if err != nil {
 		return nil, err
 	}

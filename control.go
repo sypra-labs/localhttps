@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -27,7 +28,7 @@ func ensureToken(dataDir string) (string, error) {
 	}
 	b, err := readOwnedFile(p, true)
 	if err == nil {
-		return strings.TrimSpace(string(b)), nil
+		return validateControlToken(string(b))
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return "", err
@@ -42,6 +43,38 @@ func ensureToken(dataDir string) (string, error) {
 	return t, nil
 }
 
+func validateControlToken(raw string) (string, error) {
+	token := strings.TrimSpace(raw)
+	decoded, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(decoded) != 32 || base64.RawURLEncoding.EncodeToString(decoded) != token {
+		return "", errors.New("LocalHTTPS control token is invalid")
+	}
+	return token, nil
+}
+
+func bearerControlToken(r *http.Request) string {
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 || !strings.HasPrefix(values[0], "Bearer ") {
+		return ""
+	}
+	rawToken := strings.TrimPrefix(values[0], "Bearer ")
+	if rawToken != strings.TrimSpace(rawToken) {
+		return ""
+	}
+	token, err := validateControlToken(rawToken)
+	if err != nil {
+		return ""
+	}
+	return token
+}
+
+func tokensEqual(first, second string) bool {
+	if len(first) != len(second) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(first), []byte(second)) == 1
+}
+
 type lifecycleControl struct {
 	mode      string
 	namespace string
@@ -50,8 +83,8 @@ type lifecycleControl struct {
 
 func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle lifecycleControl) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		credential := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		owner := credential == token
+		credential := bearerControlToken(r)
+		owner := credential != "" && tokensEqual(credential, token)
 		isDelegate := !owner && m.isDelegateToken(credential)
 		if !owner && !isDelegate {
 			respondError(w, http.StatusUnauthorized, "authenticate control request", nil)

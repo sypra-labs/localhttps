@@ -31,7 +31,7 @@ func cliStart(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dataDir, 0700); err != nil {
+	if err := ensurePrivateDirectory(dataDir); err != nil {
 		return err
 	}
 	if err := recoverLifecycleState(dataDir); err != nil {

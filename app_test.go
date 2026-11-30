@@ -20,6 +20,8 @@ import (
 	"time"
 )
 
+const testControlToken = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 func TestValidateUpstream(t *testing.T) {
 	valid := []string{
 		"http://127.0.0.1:8081",
@@ -51,6 +53,34 @@ func TestValidateUpstream(t *testing.T) {
 	}
 }
 
+func TestUpstreamResolutionRejectsMixedAndReboundAddresses(t *testing.T) {
+	loopback := net.ParseIP("127.0.0.1")
+	public := net.ParseIP("203.0.113.9")
+	if _, err := resolveLoopbackHostWithLookup(context.Background(), "localhost", func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{loopback, public}, nil
+	}); err == nil {
+		t.Fatal("mixed loopback and public resolution was accepted")
+	}
+
+	calls := 0
+	rebindingLookup := func(context.Context, string) ([]net.IP, error) {
+		calls++
+		if calls == 1 {
+			return []net.IP{loopback}, nil
+		}
+		return []net.IP{public}, nil
+	}
+	if _, err := validateUpstreamWithLookup("http://localhost:3000", rebindingLookup); err != nil {
+		t.Fatalf("initial loopback resolution was rejected: %v", err)
+	}
+	if _, err := dialLoopbackTCPWithLookup(context.Background(), "tcp", "localhost:3000", rebindingLookup); err == nil {
+		t.Fatal("rebound public address was dialed")
+	}
+	if calls != 2 {
+		t.Fatalf("resolver calls = %d, want route admission and connection-time resolution", calls)
+	}
+}
+
 func TestValidateListenerConfiguration(t *testing.T) {
 	if err := validateListenerConfiguration(443, 80, 49543, false); err != nil {
 		t.Fatalf("valid listener configuration: %v", err)
@@ -75,17 +105,17 @@ func TestLifecycleEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	stopped := make(chan struct{})
-	handler := controlHandler(manager, "test-token", false, lifecycleControl{mode: "ui", stop: func() { close(stopped) }})
+	handler := controlHandler(manager, testControlToken, false, lifecycleControl{mode: "ui", stop: func() { close(stopped) }})
 	status := httptest.NewRecorder()
 	statusRequest := httptest.NewRequest(http.MethodGet, "/v1/lifecycle/status", nil)
-	statusRequest.Header.Set("Authorization", "Bearer test-token")
+	statusRequest.Header.Set("Authorization", "Bearer "+testControlToken)
 	handler.ServeHTTP(status, statusRequest)
 	if status.Code != http.StatusOK {
 		t.Fatalf("status code = %d, want %d", status.Code, http.StatusOK)
 	}
 	stop := httptest.NewRecorder()
 	stopRequest := httptest.NewRequest(http.MethodPost, "/v1/lifecycle/stop", nil)
-	stopRequest.Header.Set("Authorization", "Bearer test-token")
+	stopRequest.Header.Set("Authorization", "Bearer "+testControlToken)
 	handler.ServeHTTP(stop, stopRequest)
 	if stop.Code != http.StatusAccepted {
 		t.Fatalf("stop code = %d, want %d", stop.Code, http.StatusAccepted)
@@ -102,9 +132,9 @@ func TestControlErrorsDoNotDiscloseValidationDetails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := controlHandler(manager, "test-token", true, lifecycleControl{})
+	handler := controlHandler(manager, testControlToken, true, lifecycleControl{})
 	request := httptest.NewRequest(http.MethodPost, "/v1/routes", strings.NewReader(`{"name":"api","upstream":"https://example.com"}`))
-	request.Header.Set("Authorization", "Bearer test-token")
+	request.Header.Set("Authorization", "Bearer "+testControlToken)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusBadRequest {
@@ -120,14 +150,14 @@ func TestControlAPIRejectsUnknownAndTrailingJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := controlHandler(manager, "test-token", true, lifecycleControl{})
+	handler := controlHandler(manager, testControlToken, true, lifecycleControl{})
 	for name, body := range map[string]string{
 		"unknown field":  `{"name":"api","upstream":"http://127.0.0.1:3000","unexpected":true}`,
 		"trailing value": `{"name":"api","upstream":"http://127.0.0.1:3000"} {}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodPost, "/v1/routes", strings.NewReader(body))
-			request.Header.Set("Authorization", "Bearer test-token")
+			request.Header.Set("Authorization", "Bearer "+testControlToken)
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
 			if response.Code != http.StatusBadRequest {
@@ -140,6 +170,50 @@ func TestControlAPIRejectsUnknownAndTrailingJSON(t *testing.T) {
 	}
 	if _, ok := manager.route("api"); ok {
 		t.Fatal("invalid control requests created a route")
+	}
+}
+
+func TestControlTokenValidationRejectsMalformedAndDuplicateCredentials(t *testing.T) {
+	for _, token := range []string{"", "short", testControlToken + "=", "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"} {
+		if _, err := validateControlToken(token); err == nil {
+			t.Fatalf("invalid control token %q was accepted", token)
+		}
+	}
+	if got, err := validateControlToken(testControlToken + "\n"); err != nil || got != testControlToken {
+		t.Fatalf("valid control token = %q, %v", got, err)
+	}
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := controlHandler(manager, testControlToken, false, lifecycleControl{})
+	request := httptest.NewRequest(http.MethodGet, "/v1/lifecycle/status", nil)
+	request.Header.Add("Authorization", "Bearer "+testControlToken)
+	request.Header.Add("Authorization", "Bearer "+testControlToken)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("duplicate authorization status = %d, want %d", response.Code, http.StatusUnauthorized)
+	}
+}
+
+func TestSystemControlRejectsSpoofedIdentityAndMalformedRequests(t *testing.T) {
+	registry := newSystemServiceRegistry()
+	handler := systemControlHandler(registry)
+	spoofed := httptest.NewRequest(http.MethodGet, "/v1/system/services", nil)
+	spoofed.Header.Set("X-LocalHTTPS-UID", "0")
+	spoofedResponse := httptest.NewRecorder()
+	handler.ServeHTTP(spoofedResponse, spoofed)
+	if spoofedResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("spoofed identity status = %d, want %d", spoofedResponse.Code, http.StatusUnauthorized)
+	}
+
+	malformed := httptest.NewRequest(http.MethodPost, "/v1/system/services", strings.NewReader(`{"name":"api","socketPath":"/tmp/api.sock","extra":true}`))
+	malformed = malformed.WithContext(context.WithValue(malformed.Context(), peerContextKey{}, uint32(1000)))
+	malformedResponse := httptest.NewRecorder()
+	handler.ServeHTTP(malformedResponse, malformed)
+	if malformedResponse.Code != http.StatusBadRequest || malformedResponse.Body.String() != "request could not be completed\n" {
+		t.Fatalf("malformed system request = %d %q", malformedResponse.Code, malformedResponse.Body.String())
 	}
 }
 
@@ -169,6 +243,18 @@ func TestTokenAndCAKeyRequirePrivatePermissions(t *testing.T) {
 	}
 	if _, err := loadOrCreateCA(caDirectory); err == nil {
 		t.Fatal("group-readable CA key was accepted")
+	}
+
+	issuerDirectory := t.TempDir()
+	if _, err := loadOrCreateCA(issuerDirectory); err != nil {
+		t.Fatal(err)
+	}
+	issuerKeyPath := filepath.Join(issuerDirectory, "pki", "issuer-ca.key")
+	if err := os.Chmod(issuerKeyPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateCA(issuerDirectory); err == nil {
+		t.Fatal("group-readable intermediate CA key was accepted")
 	}
 }
 
@@ -229,7 +315,7 @@ func TestUnixControlSocket(t *testing.T) {
 		t.Fatalf("open control socket: supported=%t err=%v", supported, err)
 	}
 	t.Cleanup(cleanup)
-	server := &http.Server{Handler: controlHandler(manager, "test-token", false, lifecycleControl{mode: "ui", namespace: "default", stop: func() {}})}
+	server := &http.Server{Handler: controlHandler(manager, testControlToken, false, lifecycleControl{mode: "ui", namespace: "default", stop: func() {}})}
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -244,7 +330,7 @@ func TestUnixControlSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Header.Set("Authorization", "Bearer test-token")
+	request.Header.Set("Authorization", "Bearer "+testControlToken)
 	response, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -448,9 +534,9 @@ func TestTCPServiceAnnouncementEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	handler := controlHandler(manager, "test-token", false, lifecycleControl{mode: "ui", namespace: "default", stop: func() {}})
+	handler := controlHandler(manager, testControlToken, false, lifecycleControl{mode: "ui", namespace: "default", stop: func() {}})
 	request := httptest.NewRequest(http.MethodPost, "/v1/services", strings.NewReader(`{"name":"api","upstream":"http://`+listener.Addr().String()+`","leaseSeconds":30}`))
-	request.Header.Set("Authorization", "Bearer test-token")
+	request.Header.Set("Authorization", "Bearer "+testControlToken)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusCreated {
@@ -1227,6 +1313,49 @@ func TestDashboardRendersOperationalControls(t *testing.T) {
 		if got := response.Header().Get(key); got != want {
 			t.Errorf("dashboard %s = %q, want %q", key, got, want)
 		}
+	}
+}
+
+func TestDashboardPostRequiresSameOriginAndBoundedBody(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := &gateway{manager: manager, csrf: "csrf", dashboardEnabled: true}
+	for name, body := range map[string]struct {
+		origin string
+		body   string
+	}{
+		"cross origin": {origin: "https://attacker.invalid", body: "csrf=csrf&name=api&upstream=http%3A%2F%2F127.0.0.1%3A3000"},
+		"oversized":    {origin: "https://localhttps.localhost", body: "csrf=csrf&" + strings.Repeat("x", dashboardMaxRequestBody+1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "https://localhttps.localhost/routes", strings.NewReader(body.body))
+			request.Host = dashboardHost
+			request.Header.Set("Origin", body.origin)
+			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			response := httptest.NewRecorder()
+			gateway.ServeHTTP(response, request)
+			want := http.StatusForbidden
+			if name == "oversized" {
+				want = http.StatusBadRequest
+			}
+			if response.Code != want {
+				t.Fatalf("status = %d, want %d", response.Code, want)
+			}
+		})
+	}
+	valid := httptest.NewRequest(http.MethodPost, "https://localhttps.localhost/routes", strings.NewReader("csrf=csrf&name=api&upstream=http%3A%2F%2F127.0.0.1%3A3000"))
+	valid.Host = dashboardHost
+	valid.Header.Set("Origin", "https://localhttps.localhost")
+	valid.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	validResponse := httptest.NewRecorder()
+	gateway.ServeHTTP(validResponse, valid)
+	if validResponse.Code != http.StatusSeeOther {
+		t.Fatalf("same-origin dashboard post status = %d", validResponse.Code)
+	}
+	if _, ok := manager.route("api"); !ok {
+		t.Fatal("same-origin dashboard post did not create route")
 	}
 }
 
