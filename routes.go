@@ -17,6 +17,7 @@ import (
 type Route struct {
 	Name        string    `json:"name"`
 	Upstream    string    `json:"upstream"`
+	CleanURL    bool      `json:"cleanURL,omitempty"`
 	CreatedAt   time.Time `json:"createdAt"`
 	Discovered  bool      `json:"-"`
 	SocketUID   *uint32   `json:"-"`
@@ -133,6 +134,12 @@ func validateUpstream(raw string) (*url.URL, error) {
 }
 
 func (m *Manager) add(name, upstream string) (Route, error) {
+	return m.addWithOptions(name, upstream, false)
+}
+
+// addWithOptions creates a persistent route. cleanURL makes the upstream see
+// its own authority rather than the public <name>.localhost authority.
+func (m *Manager) addWithOptions(name, upstream string, cleanURL bool) (Route, error) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if !validName(name) {
 		return Route{}, errors.New("name must be a lowercase DNS label; 'localhttps' is reserved")
@@ -145,7 +152,7 @@ func (m *Manager) add(name, upstream string) (Route, error) {
 	if _, exists := m.state.Routes[name]; exists {
 		return Route{}, fmt.Errorf("route %q already exists", name)
 	}
-	r := Route{Name: name, Upstream: upstream, CreatedAt: time.Now().UTC()}
+	r := Route{Name: name, Upstream: upstream, CleanURL: cleanURL, CreatedAt: time.Now().UTC()}
 	m.state.Routes[name] = r
 	if err := m.saveLocked(); err != nil {
 		delete(m.state.Routes, name)

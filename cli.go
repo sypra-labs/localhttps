@@ -73,17 +73,22 @@ func controlRequest(method, path string, body io.Reader) (*http.Response, error)
 func cliExpose(args []string) error {
 	fs := flag.NewFlagSet("expose", flag.ContinueOnError)
 	upstream := fs.String("to", "", "local upstream URL")
+	cleanURL := fs.Bool("clean-url", false, "send the upstream its own Host header instead of <name>.localhost")
 	if len(args) == 0 {
-		return errors.New("usage: localhttps expose <name> --to http://127.0.0.1:8081")
+		return errors.New("usage: localhttps expose <name> --to http://127.0.0.1:8081 [--clean-url]")
 	}
 	name := args[0]
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 || *upstream == "" {
-		return errors.New("usage: localhttps expose <name> --to http://127.0.0.1:8081")
+		return errors.New("usage: localhttps expose <name> --to http://127.0.0.1:8081 [--clean-url]")
 	}
-	b, _ := json.Marshal(map[string]string{"name": name, "upstream": *upstream})
+	b, _ := json.Marshal(struct {
+		Name     string `json:"name"`
+		Upstream string `json:"upstream"`
+		CleanURL bool   `json:"cleanURL"`
+	}{Name: name, Upstream: *upstream, CleanURL: *cleanURL})
 	resp, err := controlRequest(http.MethodPost, "/v1/routes", strings.NewReader(string(b)))
 	if err != nil {
 		return fmt.Errorf("could not reach LocalHTTPS; start it with 'localhttps start': %w", err)
@@ -95,7 +100,11 @@ func cliExpose(args []string) error {
 	}
 	var route Route
 	_ = json.Unmarshal(out, &route)
-	fmt.Printf("https://%s.localhost -> %s\n", route.Name, route.Upstream)
+	hostMode := "preserving public Host"
+	if route.CleanURL {
+		hostMode = "rewriting Host to upstream"
+	}
+	fmt.Printf("https://%s.localhost -> %s (%s)\n", route.Name, route.Upstream, hostMode)
 	return nil
 }
 
@@ -114,7 +123,11 @@ func cliList() error {
 		return nil
 	}
 	for _, r := range routes {
-		fmt.Printf("https://%-30s %s\n", r.Name+".localhost", r.Upstream)
+		hostMode := "public Host"
+		if r.CleanURL {
+			hostMode = "upstream Host"
+		}
+		fmt.Printf("https://%-30s %s (%s)\n", r.Name+".localhost", r.Upstream, hostMode)
 	}
 	return nil
 }
@@ -569,7 +582,7 @@ Usage:
   localhttps serve [daemon options]  (compatible alias for daemon)
   localhttps stop
   localhttps status
-  localhttps expose <name> --to http://127.0.0.1:8081
+  localhttps expose <name> --to http://127.0.0.1:8081 [--clean-url]
   localhttps announce <name> --to http://127.0.0.1:3000 [--lease 30s] [--keepalive]
   localhttps delegate <create|list|revoke> [name]
   localhttps list

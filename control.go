@@ -119,12 +119,13 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 			var request struct {
 				Name     string `json:"name"`
 				Upstream string `json:"upstream"`
+				CleanURL bool   `json:"cleanURL"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				respondError(w, http.StatusBadRequest, "decode route creation", err)
 				return
 			}
-			route, err := m.add(request.Name, request.Upstream)
+			route, err := m.addWithOptions(request.Name, request.Upstream, request.CleanURL)
 			if err != nil {
 				respondError(w, http.StatusBadRequest, "create route", err)
 				return

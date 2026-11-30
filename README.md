@@ -124,6 +124,21 @@ localhttps list
 localhttps remove api
 ```
 
+By default, LocalHTTPS preserves the public `Host` header, so the backend sees
+`api.localhost`. For a backend that expects its loopback/upstream authority,
+opt in when creating the route:
+
+```sh
+localhttps expose api --to http://127.0.0.1:8081 --clean-url
+```
+
+`--clean-url` makes the backend receive the upstream authority (for example,
+`127.0.0.1:8081`) as its `Host` header. The dashboard provides the same option
+as **Rewrite Host to upstream**. This setting applies only to that manual route;
+system namespace delegation keeps its explicit `<service>.localhost` rewrite.
+The authenticated `POST /v1/routes` control request accepts the corresponding
+boolean JSON property, `"cleanURL": true`.
+
 Route names must be lowercase DNS labels such as `api`, `web-2`, or `my-app`. `localhttps` is reserved for the dashboard.
 
 Supported upstream examples:
@@ -356,7 +371,7 @@ localhttps daemon [--port PORT] [--http-port PORT] [--mode personal|system|cli|u
 localhttps serve [daemon options]
 localhttps stop
 localhttps status
-localhttps expose NAME --to UPSTREAM
+localhttps expose NAME --to UPSTREAM [--clean-url]
 localhttps list
 localhttps remove NAME
 localhttps announce NAME --to LOOPBACK_URL [--lease DURATION] [--keepalive]

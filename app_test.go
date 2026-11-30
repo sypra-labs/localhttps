@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -530,9 +531,12 @@ func TestProxyManagerConfiguresTimeoutsAndCleansIdleEntries(t *testing.T) {
 	if _, err := manager.proxyFor(route); err != nil {
 		t.Fatal(err)
 	}
-	entry, ok := manager.proxies[route.Upstream]
-	if !ok {
+	if len(manager.proxies) != 1 {
 		t.Fatal("proxy cache entry was not created")
+	}
+	var entry proxyEntry
+	for _, cached := range manager.proxies {
+		entry = cached
 	}
 	transport, ok := entry.transport.(*http.Transport)
 	if !ok {
@@ -894,6 +898,53 @@ func TestProxyAppliesHostRewrite(t *testing.T) {
 	}
 }
 
+func TestProxyCleanURLRewritesHostWithoutAffectingOtherRoutes(t *testing.T) {
+	hosts := make(chan string, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hosts <- r.Host
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.add("preserve", upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.addWithOptions("clean", upstream.URL, true); err != nil {
+		t.Fatal(err)
+	}
+	gateway := &gateway{manager: manager}
+	for _, test := range []struct {
+		host string
+		want string
+	}{
+		{host: "preserve.localhost", want: "preserve.localhost"},
+		{host: "clean.localhost", want: target.Host},
+	} {
+		request := httptest.NewRequest(http.MethodGet, "https://"+test.host+"/", nil)
+		request.Host = test.host
+		response := httptest.NewRecorder()
+		gateway.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want %d", test.host, response.Code, http.StatusOK)
+		}
+		select {
+		case got := <-hosts:
+			if got != test.want {
+				t.Errorf("%s upstream Host = %q, want %q", test.host, got, test.want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s did not reach upstream", test.host)
+		}
+	}
+}
+
 func TestDashboardRendersOperationalControls(t *testing.T) {
 	manager, err := newManager(t.TempDir())
 	if err != nil {
@@ -912,7 +963,7 @@ func TestDashboardRendersOperationalControls(t *testing.T) {
 		t.Fatalf("dashboard status = %d", response.Code)
 	}
 	body := response.Body.String()
-	for _, action := range []string{"/services", "/delegates", "/ca/renew-issuer", "/ca/rotate-root", "/ca/remove", "/lifecycle/stop"} {
+	for _, action := range []string{"/routes", "clean-url", "/services", "/delegates", "/ca/renew-issuer", "/ca/rotate-root", "/ca/remove", "/lifecycle/stop"} {
 		if !strings.Contains(body, action) {
 			t.Fatalf("dashboard is missing %s", action)
 		}
@@ -933,12 +984,15 @@ func TestDelegateCanManageRoutesButNotLifecycle(t *testing.T) {
 	}
 	stopped := make(chan struct{})
 	handler := controlHandler(manager, "owner-token", true, lifecycleControl{mode: "both", namespace: "default", stop: func() { close(stopped) }})
-	add := httptest.NewRequest(http.MethodPost, "/v1/routes", strings.NewReader(`{"name":"api","upstream":"http://127.0.0.1:3000"}`))
+	add := httptest.NewRequest(http.MethodPost, "/v1/routes", strings.NewReader(`{"name":"api","upstream":"http://127.0.0.1:3000","cleanURL":true}`))
 	add.Header.Set("Authorization", "Bearer "+delegateToken)
 	addResponse := httptest.NewRecorder()
 	handler.ServeHTTP(addResponse, add)
 	if addResponse.Code != http.StatusCreated {
 		t.Fatalf("delegate route add status = %d, want %d: %s", addResponse.Code, http.StatusCreated, addResponse.Body.String())
+	}
+	if route, ok := manager.route("api"); !ok || !route.CleanURL {
+		t.Fatalf("control route cleanURL = %#v, found = %t", route, ok)
 	}
 	stop := httptest.NewRequest(http.MethodPost, "/v1/lifecycle/stop", nil)
 	stop.Header.Set("Authorization", "Bearer "+delegateToken)

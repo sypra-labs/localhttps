@@ -116,6 +116,7 @@ func (m *proxyManager) proxyFor(route Route) (*httputil.ReverseProxy, error) {
 	if route.SocketUID != nil {
 		key = fmt.Sprintf("%s#uid=%d", route.Upstream, *route.SocketUID)
 	}
+	key += fmt.Sprintf("#host=%s#clean=%t", route.HostRewrite, route.CleanURL)
 	if entry, ok := m.proxies[key]; ok {
 		entry.lastUsed = time.Now()
 		m.proxies[key] = entry
@@ -165,6 +166,8 @@ func (m *proxyManager) proxyFor(route Route) (*httputil.ReverseProxy, error) {
 			pr.SetXForwarded()
 			if route.HostRewrite != "" {
 				pr.Out.Host = route.HostRewrite
+			} else if route.CleanURL {
+				pr.Out.Host = target.Host
 			} else {
 				pr.Out.Host = pr.In.Host
 			}
