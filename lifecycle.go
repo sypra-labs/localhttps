@@ -38,7 +38,7 @@ func cliStart(args []string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(executable, append([]string{"serve"}, args...)...)
+	cmd := exec.Command(executable, append([]string{"daemon"}, args...)...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	configureServiceProcess(cmd)

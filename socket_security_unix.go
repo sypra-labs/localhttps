@@ -15,6 +15,10 @@ func ensureSocketDirectory(path string) error {
 	if err := os.Chmod(path, 0700); err != nil {
 		return err
 	}
+	return verifySocketDirectory(path)
+}
+
+func verifySocketDirectory(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err

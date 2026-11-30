@@ -1,304 +1,322 @@
 # LocalHTTPS
 
-LocalHTTPS gives local web services trusted, named HTTPS endpoints such as `https://test.localhost`.
+LocalHTTPS is one Go executable that runs a loopback-only HTTPS reverse proxy for local applications. It gives a local service a URL such as `https://api.localhost` without editing DNS or the hosts file.
 
-It is a single Go binary: it contains a localhost-only reverse proxy, a small browser dashboard, a CLI, and a private local certificate authority. It has no runtime dependencies, does not modify DNS or the hosts file, and does not expose applications to a network.
+The executable contains the daemon, CLI, browser dashboard, local certificate authority, reverse proxy, and discovery registry. It has no runtime dependency on another proxy.
 
-## Project layout
+## What runs where
 
-- `main.go` — command dispatch only.
-- `cli.go` — command-line commands and local client requests.
-- `server.go` — listener lifecycle and runtime modes.
-- `routes.go` — persistent route registry and upstream validation.
-- `registry.go` — common service-source registry and source precedence.
-- `proxy.go` — host routing, reverse proxying, and HTTP-to-HTTPS redirects.
-- `system_registry.go` — Linux system-mode delegated socket registry.
-- `ca.go` — local CA and leaf-certificate lifecycle.
-- `control.go` — authenticated loopback control API.
-- `dashboard.go` — browser dashboard handlers and markup.
+LocalHTTPS supports Windows, macOS, and Linux in personal mode.
 
-## What it does
+| Capability | Windows | macOS | Linux |
+|---|---|---|---|
+| Personal daemon, CLI, dashboard, manual routes | Yes | Yes | Yes |
+| Automatic HTTPS redirect on port 80 | Yes, when the port is available | Yes, normally needs elevated privileges | Yes, normally needs elevated privileges |
+| Unix-socket upstreams and discovery | No | Yes | Yes |
+| TCP lease discovery | Yes | Yes | Yes |
+| Private owner control socket | No | Yes | Yes |
+| Linux system mode | No | No | Yes |
+
+`*.localhost` resolves to the machine running the browser. LocalHTTPS listens only on `127.0.0.1` and `::1`, and accepts only loopback upstreams.
 
 ```text
-app.localhost  ->  HTTP 308 redirect  ->  https://app.localhost  ->  LocalHTTPS  ->  http://127.0.0.1:8081
+https://api.localhost -> LocalHTTPS -> http://127.0.0.1:8081
 ```
 
-`*.localhost` is a standard loopback namespace, so browsers resolve it to the machine running the browser. LocalHTTPS only accepts loopback upstreams (`localhost`, `127.0.0.1`, or `::1`).
+## Requirements
 
-By default, LocalHTTPS binds loopback port 80 and permanently redirects `*.localhost` HTTP requests to HTTPS on port 443. After a route is configured, typing `app.localhost` in a browser reliably opens `https://app.localhost` without relying on browser HTTPS-first settings.
+- Go 1.24 or newer to build from source.
+- A browser on the same machine.
+- Permission to bind the selected ports. Port 443 and the optional HTTP redirect port 80 can require elevation on macOS and Linux.
 
-### Built-in CA and TLS termination
+## Build and start
 
-LocalHTTPS creates one private root CA per user installation and keeps its key in the local configuration directory. Each LocalHTTPS namespace receives its own intermediate CA, signed by that root and name-constrained to `.localhost`; the intermediate cannot issue certificates outside that namespace's local-hostname boundary. TLS is terminated by LocalHTTPS on the loopback HTTPS listener; the proxied connection to the configured loopback upstream stays HTTP or HTTPS exactly as configured.
-
-Leaf certificates are not shared wildcard certificates. When a browser first requests `app.localhost` through TLS/SNI, LocalHTTPS mints an exact certificate for that host, serves the leaf, constrained intermediate, and local root chain, and caches it locally for up to 30 days. The root CA must be trusted once on the development machine with `localhttps trust` before browsers will accept those on-demand certificates.
-
-When upgrading an existing LocalHTTPS installation, its trusted root remains valid. On the next request, cached direct-root leaf certificates are automatically reissued through the constrained intermediate.
-
-## Install from GitHub
-
-Prerequisite: Go 1.24 or newer.
-
-Install the current default branch directly from GitHub:
-
-```sh
-go install github.com/sypra-labs/localhttps@latest
-```
-
-Ensure Go's bin directory is on your `PATH`, then verify the install:
-
-```sh
-localhttps help
-```
-
-## Run from source
-
-Clone the repository, build the binary, then start the gateway from the project directory:
+Clone and build:
 
 ```sh
 git clone git@github.com:sypra-labs/localhttps.git
 cd localhttps
 go build -o localhttps .
-./localhttps serve
 ```
 
-On Windows, use PowerShell and start the built binary with:
+On Windows PowerShell:
 
 ```powershell
 git clone git@github.com:sypra-labs/localhttps.git
 cd localhttps
 go build -o localhttps.exe .
-.\localhttps.exe serve
+.\localhttps.exe start
 ```
 
-For a development-only run without creating a binary, use `go run . serve`. Once it is running, follow the [certificate setup](#certificate-setup) section, then open `https://localhttps.localhost`.
-
-No package installer, system service, or external proxy is required. The same Go source and binary support Windows, macOS, and Linux.
-
-## Choose an interface mode
-
-Start the gateway in the mode that suits the installation environment:
-
-| Mode | Command | Use case |
-|---|---|---|
-| Personal (default) | `localhttps serve` or `localhttps serve --mode personal` | Per-user gateway with CLI and browser dashboard. |
-| System | `sudo localhttps serve --mode system` | Linux-only privileged gateway with peer-authenticated per-user socket registration. |
-| CLI only | `localhttps serve --mode cli` | Personal mode compatibility shortcut for terminals/headless systems. |
-| UI only | `localhttps serve --mode ui` | Personal mode compatibility shortcut for the browser dashboard. |
-
-CLI-only mode does not expose the dashboard. UI-only mode disables CLI route-management endpoints, while retaining a private authenticated loopback lifecycle endpoint for `start`, `status`, and `stop`. System mode requires Linux and root privileges; it adds a peer-authenticated system control socket. The default personal mode enables both personal interfaces.
-
-### Start the gateway
+On macOS or Linux:
 
 ```sh
-localhttps serve
+./localhttps start
 ```
 
-To manage it as a background local service instead, use:
+`start` launches one background daemon for the current user and namespace. It writes logs to `localhttps.log` in LocalHTTPS's data directory. A lock prevents a second daemon from taking the same namespace.
+
+Check or stop it:
 
 ```sh
-localhttps start
 localhttps status
 localhttps stop
 ```
 
-`start` launches the same gateway in the background and writes its output to `localhttps.log` in LocalHTTPS's per-user configuration directory. `stop` asks the running gateway to shut down gracefully through its authenticated loopback control endpoint. These commands manage LocalHTTPS itself; they never start or stop your application processes.
+For foreground operation, use `localhttps daemon`. `localhttps serve` is an alias for `daemon`.
 
-The default URL is `https://localhttps.localhost`. The default HTTPS port is `443`.
+### Ports
 
-On macOS and Linux, binding ports 80 and 443 normally needs elevated installation or a privileged helper. For a no-admin development session, run:
+The defaults are HTTPS on `443`, HTTP-to-HTTPS redirect on `80`, and the personal control listener on `49543`.
+
+If standard ports are unavailable, this works on every supported platform:
 
 ```sh
-localhttps serve --port 8443 --http-port 0
+localhttps start --port 8443 --http-port 0
 ```
 
-Then use URLs with `:8443`, for example `https://test.localhost:8443`.
+Use `https://api.localhost:8443`. With `--http-port 0`, there is no port-80 redirect, so include both `https://` and `:8443` in the browser URL.
 
-## Certificate setup
+## Trust the local CA
 
-On first start, LocalHTTPS creates a root certificate at its per-user configuration directory. Trust it before opening an app URL, otherwise the browser will correctly show a certificate safety warning:
+Before opening an application URL, trust the root certificate created by the personal daemon:
 
 ```sh
 localhttps trust
 ```
 
-`trust` uses the native per-user trust store on Windows and macOS. On Linux it uses the platform certificate updater and may ask for `sudo`. Restart any browser that was already open after the command completes.
+The command uses the following implemented platform mechanisms:
 
-For the certificate location and manual steps, run:
+- Windows: `certutil -user` adds the root to the current user's Root store.
+- macOS: `security add-trusted-cert` adds it to the login keychain.
+- Debian/Ubuntu: installs the root through `update-ca-certificates` and may prompt for `sudo`.
+- Fedora/RHEL: installs the root through `update-ca-trust` and may prompt for `sudo`.
+
+Firefox can use a separate certificate store. If it still reports an untrusted issuer, import the path printed by:
 
 ```sh
 localhttps trust-guide
 ```
 
-The command prints the exact certificate path and platform-specific setup directions. Trust this root certificate only on development machines you control. It is generated locally, and its private key never leaves the machine.
+Restart open browsers after trust changes. Verify the daemon with:
 
-Quick guide:
-
-- **Windows:** open the root certificate, choose **Install Certificate** → **Current User** → **Trusted Root Certification Authorities**.
-- **macOS:** import it into the **login** keychain with Keychain Access and set it to **Always Trust**.
-- **Debian/Ubuntu:** copy it to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`.
-- **Fedora/RHEL:** copy it to `/etc/pki/ca-trust/source/anchors/` and run `sudo update-ca-trust`.
-- **Firefox:** may use its own certificate store; import it under Settings → Privacy & Security → Certificates → Authorities.
-
-Restart the browser after adding trust. Open `https://localhttps.localhost/healthz` to verify the installation.
-
-## Add a route manually
-
-Start your application on a loopback address, then create its HTTPS route:
-
-```sh
-localhttps expose test --to http://127.0.0.1:8081
+```text
+https://localhttps.localhost/healthz
+https://localhttps.localhost/readyz
 ```
 
-Open `https://test.localhost` in a browser. With the no-admin `--port 8443` option, open `https://test.localhost:8443` instead.
+`healthz` reports that the process is alive. `readyz` reports `503` while the daemon is starting or draining during shutdown.
 
-The same actions are available from the basic dashboard at `https://localhttps.localhost` when running in UI or both mode.
+## Personal mode routes
 
-### Unix-domain socket upstreams
+Personal mode is the default. It provides the dashboard at `https://localhttps.localhost`, the CLI, and persistent manual routes.
 
-On macOS and Linux, an HTTP service listening on a Unix-domain socket can be exposed directly:
+Start an application on a loopback address, then create a route:
 
 ```sh
-localhttps expose api --to http+unix:///absolute/path/to/api.sock
+localhttps expose api --to http://127.0.0.1:8081
 ```
 
-LocalHTTPS terminates browser TLS, then sends HTTP over the specified Unix socket. Socket paths must be absolute. This upstream type is unavailable on Windows; use a loopback TCP URL there.
+Open `https://api.localhost`. List or remove persistent routes with:
 
-### Automatic socket discovery
+```sh
+localhttps list
+localhttps remove api
+```
 
-Unix services can self-register without creating a manual route. LocalHTTPS lazily maps a socket named `<app-name>.sock` in its private socket directory to `https://<app-name>.localhost`.
+Route names must be lowercase DNS labels such as `api`, `web-2`, or `my-app`. `localhttps` is reserved for the dashboard.
+
+Supported upstream examples:
+
+```text
+http://localhost:PORT
+http://127.0.0.1:PORT
+http://[::1]:PORT
+https://localhost:PORT
+http+unix:///absolute/path/service.sock   (macOS and Linux only)
+```
+
+LAN and public-IP upstreams are rejected.
+
+## Data locations
+
+Personal-mode data is stored below the operating system's user configuration directory in a `localhttps` folder:
+
+| Platform | Configuration root |
+|---|---|
+| Windows | `%AppData%\localhttps` |
+| macOS | `~/Library/Application Support/localhttps` |
+| Linux | `$XDG_CONFIG_HOME/localhttps`, or `~/.config/localhttps` |
+
+The folder contains the route and delegate configuration, control token, logs, runtime state, socket directory on macOS/Linux, and PKI material. A named `LOCALHTTPS_NAMESPACE` is stored below `namespaces/NAME`. Linux system mode instead uses `/var/lib/localhttps` for private state and `/etc/localhttps/root-ca.crt` for its public root certificate.
+
+### Interface modes
+
+```sh
+localhttps start                       # personal daemon with CLI and dashboard
+localhttps start --mode cli            # no dashboard
+localhttps start --mode ui             # dashboard; CLI route-management endpoints disabled
+```
+
+`status` and `stop` remain available in personal CLI and UI modes. UI mode does not accept CLI route-management operations such as `expose` or `remove`.
+
+## Unix sockets on macOS and Linux
+
+### Explicit socket route
+
+Expose an HTTP service that listens on an absolute Unix-domain socket:
+
+```sh
+localhttps expose api --to http+unix:///absolute/path/api.sock
+```
+
+Windows does not support `http+unix` upstreams in this program; use a loopback TCP route there.
+
+### Socket discovery
+
+On macOS and Linux, an application can bind a socket in LocalHTTPS's private socket directory instead of creating a manual route:
 
 ```sh
 localhttps socket-dir
-# Example output: /home/you/.config/localhttps/sockets
 ```
 
-Have the application bind its HTTP server to the returned directory using the required name, for example `api.sock`. LocalHTTPS then discovers it on the first request to `https://api.localhost` and forwards HTTP over the socket. Socket routes also appear in the dashboard and `localhttps list` as socket discovery routes.
+If that command prints `/path/to/sockets`, bind the application to `/path/to/sockets/api.sock`. LocalHTTPS maps it to `https://api.localhost`.
 
-The directory is private to the current user. A manually configured CLI or dashboard route always takes precedence over a discovered socket with the same name. macOS and Linux support this mechanism natively. On Windows, use the equivalent loopback TCP pattern (`http://127.0.0.1:<port>`) with either the manual route flow or the TCP discovery registry below; Windows named pipes are not HTTP sockets and require an application-specific adapter.
+The directory is owner-only. Discovery verifies the directory, socket type, and socket owner for every lookup. It performs a liveness connection at most once every two seconds; Linux also validates the connected server's peer UID. A manual route with the same name takes precedence.
 
-### System-mode socket registration
+## TCP lease discovery
 
-Linux system mode provides a privileged gateway for multiple local users. A user registers their own service over the daemon's system Unix control socket:
-
-```sh
-sudo localhttps serve --mode system
-localhttps trust --system
-localhttps system-register api --socket /run/user/1000/api.sock
-```
-
-The daemon publishes only its public root certificate at `/etc/localhttps/root-ca.crt`; each desktop user should run `localhttps trust --system` once before using its routes. The private CA key stays in the daemon's private state directory. The daemon receives the caller's kernel peer UID, derives a unique hostname such as `u1000--api.localhost`, and verifies that the socket belongs to that UID before accepting the registration. Before each connection it checks the filesystem socket again and, on Linux, confirms the connected server's kernel peer UID before forwarding any HTTP. This two-stage proof prevents one user from registering, replacing, or serving another user's socket. System registrations are in-memory and must be submitted again after a system daemon restart. This is deliberately Unix/Linux-only; Windows requires a named-pipe ACL implementation before it can provide equivalent OS-peer authentication.
-
-### Automatic loopback TCP discovery
-
-Loopback TCP is supported on Windows, macOS, and Linux. TCP ports do not carry a hostname, so a service self-registers through LocalHTTPS's authenticated local registry with a short lease:
+TCP leases are available on Windows, macOS, and Linux. Start the loopback service first, then announce it:
 
 ```sh
 localhttps announce api --to http://127.0.0.1:3000 --lease 30s --keepalive
 ```
 
-`--keepalive` renews the service lease until interrupted. An app can implement the same authenticated `POST /v1/services` heartbeat itself using the per-user LocalHTTPS control token; it sends `name`, `upstream`, and `leaseSeconds`. If heartbeats stop, the mapping automatically expires. This avoids port scanning and lets the daemon know the intended hostname. Manual CLI/dashboard routes win over both TCP and socket discoveries.
+`--keepalive` renews the lease until interrupted. Without it, the lease expires after the supplied duration. The accepted duration is one second through five minutes; the default is 30 seconds.
 
-The daemon actively removes expired leases once per second. `GET /v1/services` returns the active leased services for authenticated diagnostics.
+The daemon also performs bounded TCP liveness checks. A lease is removed if its upstream becomes unreachable, even before its expiry time. Persistent manual routes take precedence over discovered TCP routes.
 
-## Namespaces and multiple users
+## Namespaces and delegated personal access
 
-LocalHTTPS data is already separated by operating-system user. To create an additional isolated namespace for the same user, set `LOCALHTTPS_NAMESPACE` to a lowercase DNS label before running LocalHTTPS and its client commands:
+Set `LOCALHTTPS_NAMESPACE` to create another personal configuration namespace:
 
 ```sh
-LOCALHTTPS_NAMESPACE=team-a localhttps start
-LOCALHTTPS_NAMESPACE=team-a localhttps socket-dir
+LOCALHTTPS_NAMESPACE=team-a localhttps start --port 8443 --http-port 0 --control-port 49544
+LOCALHTTPS_NAMESPACE=team-a localhttps expose api --to http://127.0.0.1:3000
 ```
 
-Each namespace has its own constrained intermediate CA, control token, socket directory, route store, and discovery registry; the per-user root CA stays the common trust anchor. If multiple namespaces run at the same time, give each service distinct HTTPS, HTTP, and control ports with `localhttps start --port ... --http-port ... --control-port ...`.
+Namespaces have separate route stores, tokens, socket directories, intermediate CAs, and runtime state. The HTTPS hostname and ports are still machine-wide, so use different ports for simultaneous namespaces.
 
-Namespaces are per-user data isolation, not OS-identity routing. Loopback ports and `app.localhost` are machine-global, so one standard-port daemon should own a hostname at a time. On Linux, system mode supplies the distinct system-wide model: it uses OS peer credentials and user-qualified hostnames such as `u1000--app.localhost`. Windows and macOS remain personal-mode platforms until they have an equivalent peer-authenticated control transport.
-
-### Delegating route management
-
-The namespace owner can create a revocable, route-management delegate token:
+The namespace owner can delegate route management:
 
 ```sh
 localhttps delegate create teammate
 ```
 
-The command prints the token once. A delegate uses it from their own account without access to the owner's CA key or primary control token:
+The printed token is shown once. A delegate can use it with the owning daemon's TCP control port:
 
 ```sh
-LOCALHTTPS_DELEGATION_TOKEN=<shared-token> \
+LOCALHTTPS_DELEGATION_TOKEN=TOKEN \
 LOCALHTTPS_CONTROL_PORT=49543 \
 localhttps expose api --to http://127.0.0.1:3000
 ```
 
-Delegate tokens can list, add, remove, and announce routes in that namespace. They cannot trust certificates, stop the daemon, create further delegates, or access CA private keys. Owners can inspect and revoke access with `localhttps delegate list` and `localhttps delegate revoke teammate`.
+Delegates can list, add, remove, and announce routes. They cannot stop the daemon, create or revoke delegates, trust certificates, or access CA keys. Revoke a delegate with `localhttps delegate revoke teammate`.
 
-Delegated manual route management requires a daemon running in the default `both` or explicit `cli` mode. Leased TCP announcements work in every mode because their local registry endpoint remains authenticated and available.
+## Linux system mode
 
-Delegation is capability-token based, not an assertion of the caller's operating-system identity. Keep tokens in each delegate's private credential store and revoke them immediately if exposed.
+System mode is Linux-only and must run as root:
 
-### Control channels
-
-On Unix systems, owner commands use a private owner-only Unix control socket by default. The loopback TCP control listener remains available for delegates and for Windows, always requiring its bearer credential. Set `LOCALHTTPS_CONTROL_PORT` to select the owner daemon's TCP control port when connecting from another local user.
-
-## CLI
-
-```text
-localhttps serve [--port 443] [--http-port 80] [--mode personal|system|cli|ui] [--control-port 49543]
-localhttps start [serve options]
-localhttps stop
-localhttps status
-localhttps expose <name> --to http://127.0.0.1:8081
-localhttps announce <name> --to http://127.0.0.1:3000 [--lease 30s] [--keepalive]
-localhttps delegate <create|list|revoke> [name]
-localhttps list
-localhttps remove <name>
-localhttps socket-dir
-localhttps system-register <name> --socket /absolute/path.sock
-localhttps trust [--system]
-localhttps trust-guide
+```sh
+sudo localhttps daemon --mode system
 ```
 
-Route names must be lowercase DNS labels, such as `test`, `api`, or `my-app`. `localhttps` is reserved for the dashboard.
+It is a foreground root gateway. Stop it with a signal or manage it with an OS service manager.
 
-## Security boundaries
+System mode has no dashboard, personal control API, manual routes, personal socket discovery, or TCP lease discovery. Its only user-facing control surface is `/run/localhttps/control.sock`, which uses Linux peer credentials.
 
-- The HTTPS listener binds only to `127.0.0.1` and `::1`.
-- The control API binds only to `127.0.0.1` and requires a locally stored bearer token.
-- Upstreams must be loopback URLs; LAN and public addresses are rejected.
-- On Unix, `http+unix:///absolute/path.sock` upstreams are supported in addition to loopback TCP URLs.
-- On Unix, `<name>.sock` files in LocalHTTPS's private socket directory are lazily discovered as `<name>.localhost` routes.
-- The Unix socket directory is owner-only (`0700`); discovered sockets must be real socket files owned by the current user.
-- TCP discovery requires an authenticated, lease-based self-registration; arbitrary listening ports are never scanned.
-- Delegates receive revocable route-management tokens; CA keys and lifecycle controls remain owner-only.
-- On Unix, owner control uses an owner-only Unix socket; delegated and Windows control remains authenticated TCP.
-- System mode derives user-qualified hostnames from Linux peer credentials, rechecks delegated socket ownership before dialing, and verifies the connected Unix peer before forwarding.
-- The proxy manager reuses one reverse-proxy instance and transport per upstream/owner identity, while never sharing a delegated Unix-socket transport across users.
-- The local CA has a unique root per installation. Leaf certificates last 30 days and renew automatically.
-- This is a development tool, not an internet-facing reverse proxy.
+Each user registers a Unix socket that they own:
+
+```sh
+localhttps system-register api --socket /run/user/1000/api.sock
+```
+
+The resulting route is user-qualified, for example `https://u1000--api.localhost`. The gateway verifies socket ownership when registering and before forwarding. It also verifies the connected Unix peer UID before opening a new upstream connection.
+
+The system root certificate is published at `/etc/localhttps/root-ca.crt`. Each desktop user must trust it:
+
+```sh
+localhttps trust --system
+sudo localhttps cert diagnose --system
+```
+
+System registrations are kept only in memory and must be submitted again after the system daemon restarts.
+
+## Certificate lifecycle and diagnostics
+
+Personal mode creates one root CA and one `.localhost`-constrained intermediate per namespace. System mode keeps its CA under `/var/lib/localhttps` and publishes only its public root certificate.
+
+Leaves are minted per hostname on demand. Leaves renew during their final day; intermediates renew during their final 30 days. A root CA is never silently replaced because replacement requires trusting a new root.
+
+Inspect certificates, signatures, key permissions, and expiry without changing the CA:
+
+```sh
+localhttps cert diagnose
+sudo localhttps cert diagnose --system
+```
+
+The command exits nonzero when it finds an invalid chain, mismatched key, unsafe key permissions (on Unix), or expired certificate.
+
+## Reliability behavior
+
+- Personal configuration writes use an atomic primary file and retain a `.bak` copy.
+- A valid `.tmp` or `.bak` configuration is restored after an interrupted or corrupt write; the damaged primary is preserved with a `.corrupt-...` suffix.
+- Upstream proxy transports have bounded dial, TLS-handshake, response-header, and idle-connection timeouts.
+- Idle proxy cache entries are removed after five minutes.
+- During shutdown, the daemon marks itself unready and allows in-flight HTTP requests up to five seconds to complete.
+
+## Command reference
+
+```text
+localhttps start [daemon options]
+localhttps daemon [--port PORT] [--http-port PORT] [--mode personal|system|cli|ui] [--control-port PORT]
+localhttps serve [daemon options]
+localhttps stop
+localhttps status
+localhttps expose NAME --to UPSTREAM
+localhttps list
+localhttps remove NAME
+localhttps announce NAME --to LOOPBACK_URL [--lease DURATION] [--keepalive]
+localhttps socket-dir
+localhttps delegate create|list|revoke [NAME]
+localhttps trust [--system]
+localhttps trust-guide
+localhttps cert diagnose [--system]
+localhttps system-register NAME --socket ABSOLUTE_SOCKET_PATH
+```
+
+`system-register` and `trust --system` are Linux system-mode commands. `socket-dir` and `http+unix` upstreams require macOS or Linux.
 
 ## Troubleshooting
 
-### The browser reports an untrusted certificate
+### `localhttps start` cannot bind a port
 
-Run `localhttps trust`, then fully restart the browser. Firefox can require a separate import; run `localhttps trust-guide` for its certificate path and manual steps.
-
-### Port 80 or 443 is already in use or permission is denied
-
-Run `localhttps serve --port 8443 --http-port 0` and include `:8443` in the URL. A portless `app.localhost` URL requires loopback ports 80 and 443. For a permanent standard-port installation, stop the conflicting local web server and install a platform service/privileged helper.
-
-### A route returns “Upstream unavailable”
-
-Verify that the app is running and listening on the exact loopback URL in the route. For example:
+Use another HTTPS port on any platform:
 
 ```sh
-curl http://127.0.0.1:8081
-./localhttps list
+localhttps start --port 8443 --http-port 0
 ```
 
-### The dashboard will not load
+Use `https://name.localhost:8443`. On macOS and Linux, standard ports normally require elevated privileges.
 
-Start the gateway with `localhttps serve`, verify certificate trust, then visit `https://localhttps.localhost`. If running on a custom HTTPS port, include that port in the URL.
+### Browser shows a certificate warning
 
-## Project status
+Run `localhttps trust` for personal mode or `localhttps trust --system` for Linux system mode, then restart the browser. Use `localhttps cert diagnose` to inspect the personal chain.
 
-This is an initial local-development implementation. Install it from GitHub with Go, run it in the interface mode that fits the environment, and start it manually or through your preferred OS-specific process manager.
+### Route returns `Upstream unavailable`
+
+Confirm that the application is still listening on exactly the loopback URL or Unix socket configured for the route. For a TCP lease, run the application before announcing it; unreachable lease targets are removed.
+
+### Dashboard is unavailable
+
+The dashboard is available only in personal or UI mode. It is intentionally absent in CLI and Linux system modes.

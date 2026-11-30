@@ -86,7 +86,7 @@ func cliExpose(args []string) error {
 	b, _ := json.Marshal(map[string]string{"name": name, "upstream": *upstream})
 	resp, err := controlRequest(http.MethodPost, "/v1/routes", strings.NewReader(string(b)))
 	if err != nil {
-		return fmt.Errorf("could not reach LocalHTTPS; start it with 'localhttps serve': %w", err)
+		return fmt.Errorf("could not reach LocalHTTPS; start it with 'localhttps start': %w", err)
 	}
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(resp.Body)
@@ -102,7 +102,7 @@ func cliExpose(args []string) error {
 func cliList() error {
 	resp, err := controlRequest(http.MethodGet, "/v1/routes", nil)
 	if err != nil {
-		return fmt.Errorf("could not reach LocalHTTPS; start it with 'localhttps serve': %w", err)
+		return fmt.Errorf("could not reach LocalHTTPS; start it with 'localhttps start': %w", err)
 	}
 	defer resp.Body.Close()
 	var routes []Route
@@ -250,7 +250,7 @@ func announceService(name, upstream string, lease time.Duration) error {
 	}
 	resp, err := controlRequest(http.MethodPost, "/v1/services", strings.NewReader(string(body)))
 	if err != nil {
-		return fmt.Errorf("could not reach LocalHTTPS; start it with 'localhttps serve': %w", err)
+		return fmt.Errorf("could not reach LocalHTTPS; start it with 'localhttps start': %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
@@ -360,12 +360,40 @@ func cliTrust(args []string) error {
 	return nil
 }
 
+func cliCertificate(args []string) error {
+	if len(args) == 0 || args[0] != "diagnose" {
+		return errors.New("usage: localhttps cert diagnose [--system]")
+	}
+	fs := flag.NewFlagSet("cert", flag.ContinueOnError)
+	system := fs.Bool("system", false, "inspect the Linux system-mode CA")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: localhttps cert diagnose [--system]")
+	}
+	dataDir, err := dataDirectory()
+	if *system {
+		dataDir, err = systemDataDirectory()
+	}
+	if err != nil {
+		return err
+	}
+	diagnostics, err := diagnoseCA(dataDir)
+	if err != nil {
+		return err
+	}
+	fmt.Println(formatCADiagnostics(diagnostics))
+	return certificateDiagnosticsError(diagnostics)
+}
+
 func printUsage() {
 	fmt.Print(`LocalHTTPS - local HTTPS routes for localhost services
 
 Usage:
-  localhttps serve [--port 443] [--http-port 80] [--mode personal|system|cli|ui] [--control-port 49543]
-  localhttps start [serve options]
+  localhttps start [daemon options]
+  localhttps daemon [--port 443] [--http-port 80] [--mode personal|system|cli|ui] [--control-port 49543]
+  localhttps serve [daemon options]  (compatible alias for daemon)
   localhttps stop
   localhttps status
   localhttps expose <name> --to http://127.0.0.1:8081
@@ -376,8 +404,9 @@ Usage:
   localhttps socket-dir
   localhttps system-register <name> --socket /absolute/path.sock
   localhttps trust [--system]
+  localhttps cert diagnose [--system]
   localhttps trust-guide
 
-The dashboard is available at https://localhttps.localhost in ui or both mode.
+The dashboard is available at https://localhttps.localhost in ui or personal mode.
 `)
 }

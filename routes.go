@@ -33,6 +33,7 @@ type Manager struct {
 	services  map[string]discoveredService
 	delegates map[string]delegate
 	registry  *serviceRegistry
+	sockets   *unixSocketSource
 }
 
 func newManager(dataDir string) (*Manager, error) {
@@ -45,14 +46,16 @@ func newManager(dataDir string) (*Manager, error) {
 			return nil, err
 		}
 	}
-	b, err := os.ReadFile(filepath.Join(dataDir, "routes.json"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	routesPath := filepath.Join(dataDir, "routes.json")
+	b, _, err := recoverConfigFile(routesPath, func(content []byte) bool {
+		var candidate persistedState
+		return json.Unmarshal(content, &candidate) == nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("recover routes: %w", err)
 	}
-	if err == nil {
-		if err := json.Unmarshal(b, &m.state); err != nil {
-			return nil, fmt.Errorf("read routes: %w", err)
-		}
+	if b != nil && json.Unmarshal(b, &m.state) != nil {
+		return nil, errors.New("recovered routes could not be decoded")
 	}
 	if m.state.Routes == nil {
 		m.state.Routes = map[string]Route{}
@@ -60,7 +63,8 @@ func newManager(dataDir string) (*Manager, error) {
 	if err := m.loadDelegates(); err != nil {
 		return nil, err
 	}
-	m.registry = newServiceRegistry(manualRouteSource{m}, unixSocketSource{dataDir}, leasedTCPSource{m})
+	m.sockets = newUnixSocketSource(dataDir)
+	m.registry = newServiceRegistry(manualRouteSource{m}, m.sockets, leasedTCPSource{m})
 	return m, nil
 }
 
@@ -69,11 +73,7 @@ func (m *Manager) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(m.dataDir, "routes.json.tmp")
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(m.dataDir, "routes.json"))
+	return writeConfigFile(filepath.Join(m.dataDir, "routes.json"), b)
 }
 
 func validName(name string) bool {
@@ -166,6 +166,9 @@ func socketDirectory(dataDir string) string {
 
 func socketRoute(dataDir, name string) (Route, bool) {
 	if runtime.GOOS == "windows" || !validName(name) {
+		return Route{}, false
+	}
+	if err := verifySocketDirectory(socketDirectory(dataDir)); err != nil {
 		return Route{}, false
 	}
 	path := filepath.Join(socketDirectory(dataDir), name+".sock")

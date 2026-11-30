@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -17,6 +19,8 @@ type discoveredService struct {
 	Name      string    `json:"name"`
 	Upstream  string    `json:"upstream"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	RenewedAt time.Time `json:"renewedAt"`
+	CheckedAt time.Time `json:"checkedAt,omitempty"`
 }
 
 func (m *Manager) announceService(name, upstream string, lease time.Duration) (discoveredService, error) {
@@ -37,7 +41,8 @@ func (m *Manager) announceService(name, upstream string, lease time.Duration) (d
 	if lease < time.Second || lease > maxServiceLease {
 		return discoveredService{}, fmt.Errorf("lease must be between 1s and %s", maxServiceLease)
 	}
-	service := discoveredService{Name: name, Upstream: upstream, ExpiresAt: time.Now().Add(lease).UTC()}
+	now := time.Now().UTC()
+	service := discoveredService{Name: name, Upstream: upstream, RenewedAt: now, ExpiresAt: now.Add(lease)}
 	m.mu.Lock()
 	m.services[name] = service
 	m.mu.Unlock()
@@ -53,41 +58,76 @@ func (m *Manager) removeService(name string) {
 func (m *Manager) serviceRoute(name string) (Route, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	service, ok := m.services[name]
+	service, ok := m.validServiceLocked(name, time.Now())
 	if !ok {
-		return Route{}, false
-	}
-	if time.Now().After(service.ExpiresAt) {
-		delete(m.services, name)
 		return Route{}, false
 	}
 	return Route{Name: service.Name, Upstream: service.Upstream, Discovered: true}, true
 }
 
 func (m *Manager) serviceRoutes() []Route {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := time.Now()
-	routes := make([]Route, 0, len(m.services))
-	for name, service := range m.services {
-		if now.After(service.ExpiresAt) {
-			delete(m.services, name)
-			continue
+	m.mu.RLock()
+	names := make([]string, 0, len(m.services))
+	for name := range m.services {
+		names = append(names, name)
+	}
+	m.mu.RUnlock()
+	routes := make([]Route, 0, len(names))
+	for _, name := range names {
+		if route, ok := m.serviceRoute(name); ok {
+			routes = append(routes, route)
 		}
-		routes = append(routes, Route{Name: service.Name, Upstream: service.Upstream, Discovered: true})
 	}
 	return routes
 }
 
 func (m *Manager) pruneExpiredServices() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := time.Now()
-	for name, service := range m.services {
-		if now.After(service.ExpiresAt) {
-			delete(m.services, name)
+	_ = m.serviceRoutes()
+}
+
+func (m *Manager) validServiceLocked(name string, now time.Time) (discoveredService, bool) {
+	service, ok := m.services[name]
+	if !ok {
+		return discoveredService{}, false
+	}
+	if !now.Before(service.ExpiresAt) {
+		delete(m.services, name)
+		return discoveredService{}, false
+	}
+	if !service.CheckedAt.IsZero() && now.Sub(service.CheckedAt) < discoveryProbeInterval {
+		return service, true
+	}
+	target, err := validateUpstream(service.Upstream)
+	if err != nil || !probeTCP(target) {
+		// A lease is a claim that the process is available. Once its loopback
+		// endpoint disappears, withdraw it immediately rather than leaving a
+		// route that consistently returns 502 until the lease expires.
+		delete(m.services, name)
+		return discoveredService{}, false
+	}
+	service.CheckedAt = now.UTC()
+	m.services[name] = service
+	return service, true
+}
+
+func probeTCP(target *url.URL) bool {
+	if target == nil || (target.Scheme != "http" && target.Scheme != "https") {
+		return false
+	}
+	port := target.Port()
+	if port == "" {
+		if target.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
 		}
 	}
+	connection, err := net.DialTimeout("tcp", net.JoinHostPort(target.Hostname(), port), discoveryProbeTimeout)
+	if err != nil {
+		return false
+	}
+	_ = connection.Close()
+	return true
 }
 
 func (m *Manager) watchServiceLeases(ctx context.Context) {

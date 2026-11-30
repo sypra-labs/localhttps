@@ -219,11 +219,17 @@ func TestTCPServiceDiscoveryLeaseAndManualPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.announceService("api", "http://127.0.0.1:3000", time.Minute); err != nil {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	upstream := "http://" + listener.Addr().String()
+	if _, err := manager.announceService("api", upstream, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	route, ok := manager.route("api")
-	if !ok || !route.Discovered || route.Upstream != "http://127.0.0.1:3000" {
+	if !ok || !route.Discovered || route.Upstream != upstream {
 		t.Fatalf("discovered route = %#v, found = %t", route, ok)
 	}
 	if _, err := manager.add("api", "http://127.0.0.1:3001"); err != nil {
@@ -251,8 +257,13 @@ func TestTCPServiceAnnouncementEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
 	handler := controlHandler(manager, "test-token", false, lifecycleControl{mode: "ui", namespace: "default", stop: func() {}})
-	request := httptest.NewRequest(http.MethodPost, "/v1/services", strings.NewReader(`{"name":"api","upstream":"http://127.0.0.1:3000","leaseSeconds":30}`))
+	request := httptest.NewRequest(http.MethodPost, "/v1/services", strings.NewReader(`{"name":"api","upstream":"http://`+listener.Addr().String()+`","leaseSeconds":30}`))
 	request.Header.Set("Authorization", "Bearer test-token")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -261,6 +272,59 @@ func TestTCPServiceAnnouncementEndpoint(t *testing.T) {
 	}
 	if route, ok := manager.route("api"); !ok || !route.Discovered {
 		t.Fatalf("announced route = %#v, found = %t", route, ok)
+	}
+}
+
+func TestTCPDiscoveryWithdrawsStaleService(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.announceService("api", "http://"+listener.Addr().String(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manager.route("api"); !ok {
+		t.Fatal("healthy service was not discoverable")
+	}
+	_ = listener.Close()
+	manager.mu.Lock()
+	service := manager.services["api"]
+	service.CheckedAt = time.Now().Add(-discoveryProbeInterval)
+	manager.services["api"] = service
+	manager.mu.Unlock()
+	if _, ok := manager.route("api"); ok {
+		t.Fatal("stale TCP service remained discoverable")
+	}
+}
+
+func TestUnixSocketDiscoveryWithdrawsStaleSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket discovery is unavailable on Windows")
+	}
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", filepath.Join(socketDirectory(manager.dataDir), "api.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manager.route("api"); !ok {
+		t.Fatal("healthy socket was not discoverable")
+	}
+	_ = listener.Close()
+	manager.sockets.mu.Lock()
+	for key, check := range manager.sockets.checks {
+		check.checkedAt = time.Now().Add(-discoveryProbeInterval)
+		manager.sockets.checks[key] = check
+	}
+	manager.sockets.mu.Unlock()
+	if _, ok := manager.route("api"); ok {
+		t.Fatal("stale Unix socket remained discoverable")
 	}
 }
 
@@ -315,6 +379,9 @@ func TestServiceRegistryUsesSourcePriority(t *testing.T) {
 	if len(routes) != 2 {
 		t.Fatalf("route count = %d, want 2", len(routes))
 	}
+	if routes := newServiceRegistry(inconsistentServiceSource{}).List(); len(routes) != 0 {
+		t.Fatalf("registry listed stale route: %#v", routes)
+	}
 }
 
 type testServiceSource struct {
@@ -333,6 +400,16 @@ func (s testServiceSource) List() []Route {
 		routes = append(routes, route)
 	}
 	return routes
+}
+
+type inconsistentServiceSource struct{}
+
+func (inconsistentServiceSource) Name() string { return "inconsistent" }
+func (inconsistentServiceSource) Lookup(string) (Route, bool) {
+	return Route{}, false
+}
+func (inconsistentServiceSource) List() []Route {
+	return []Route{{Name: "stale", Upstream: "http://127.0.0.1:3000"}}
 }
 
 func TestSystemRouteName(t *testing.T) {
@@ -359,6 +436,158 @@ func TestProxyManagerReusesProxy(t *testing.T) {
 	if first != second {
 		t.Fatal("proxy manager did not reuse the upstream proxy")
 	}
+}
+
+func TestProxyManagerConfiguresTimeoutsAndCleansIdleEntries(t *testing.T) {
+	manager := newProxyManager()
+	route := Route{Name: "api", Upstream: "http://127.0.0.1:3000"}
+	if _, err := manager.proxyFor(route); err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := manager.proxies[route.Upstream]
+	if !ok {
+		t.Fatal("proxy cache entry was not created")
+	}
+	transport, ok := entry.transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T, want *http.Transport", entry.transport)
+	}
+	if transport.ResponseHeaderTimeout != proxyResponseHeaderTimeout || transport.TLSHandshakeTimeout != proxyTLSHandshakeTimeout {
+		t.Fatalf("unexpected proxy timeouts: header=%s TLS=%s", transport.ResponseHeaderTimeout, transport.TLSHandshakeTimeout)
+	}
+	manager.cleanup(entry.lastUsed.Add(proxyCacheIdleTTL + time.Second))
+	if len(manager.proxies) != 0 {
+		t.Fatal("idle proxy cache entry was not removed")
+	}
+}
+
+func TestRouteConfigurationRecoversFromBackup(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(directory, "routes.json"), []byte("not JSON"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	backup := []byte(`{"routes":{"api":{"name":"api","upstream":"http://127.0.0.1:3000"}}}`)
+	if err := os.WriteFile(filepath.Join(directory, "routes.json.bak"), backup, 0600); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := newManager(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, ok := manager.route("api")
+	if !ok || route.Upstream != "http://127.0.0.1:3000" {
+		t.Fatalf("recovered route = %#v, found = %t", route, ok)
+	}
+	matches, err := filepath.Glob(filepath.Join(directory, "routes.json.corrupt-*"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("corrupt route configuration was not retained: %v", matches)
+	}
+}
+
+func TestRuntimeStateRecoversTemporaryWrite(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.WriteFile(runtimeStatePath(directory)+".tmp", []byte(`{"controlPort":49544,"pid":7,"mode":"personal"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := controlPortForData(directory); got != 49544 {
+		t.Fatalf("recovered control port = %d, want 49544", got)
+	}
+	if _, err := os.Stat(runtimeStatePath(directory)); err != nil {
+		t.Fatalf("runtime state was not restored: %v", err)
+	}
+}
+
+func TestHealthReadinessDuringStartup(t *testing.T) {
+	health := newDaemonHealth()
+	gateway := &gateway{health: health, dashboardEnabled: false}
+	request := httptest.NewRequest(http.MethodGet, "https://localhttps.localhost/readyz", nil)
+	request.Host = dashboardHost
+	response := httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unready status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+	health.ready.Store(true)
+	response = httptest.NewRecorder()
+	gateway.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("ready status = %d, want %d", response.Code, http.StatusOK)
+	}
+}
+
+func TestGracefulShutdownWaitsForInflightRequest(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		_, _ = io.WriteString(w, "complete")
+	})}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.Serve(listener) }()
+	responseDone := make(chan error, 1)
+	go func() {
+		response, err := http.Get("http://" + listener.Addr().String())
+		if err == nil {
+			_, _ = io.ReadAll(response.Body)
+			_ = response.Body.Close()
+		}
+		responseDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("request did not reach server")
+	}
+	shutdownDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		shutdownDone <- shutdownServers(ctx, []*http.Server{server}, nil)
+	}()
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("shutdown returned before in-flight request finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-responseDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("in-flight request did not complete")
+	}
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("graceful shutdown did not complete")
+	}
+}
+
+func TestDaemonLockIsExclusive(t *testing.T) {
+	directory := t.TempDir()
+	first, err := acquireDaemonLock(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.release()
+	if _, err := acquireDaemonLock(directory); err == nil {
+		t.Fatal("second daemon lock must be rejected")
+	}
+	first.release()
+	second, err := acquireDaemonLock(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.release()
 }
 
 func TestCAMintsDistinctCertificatesForEachHost(t *testing.T) {
@@ -406,6 +635,38 @@ func TestCAMintsDistinctCertificatesForEachHost(t *testing.T) {
 	intermediates.AddCert(ca.issuerCert)
 	if _, err := firstCert.Verify(x509.VerifyOptions{DNSName: "first.localhost", Roots: roots, Intermediates: intermediates}); err != nil {
 		t.Fatalf("constrained chain did not verify: %v", err)
+	}
+}
+
+func TestCertificateDiagnosticsValidateHealthyChain(t *testing.T) {
+	directory := t.TempDir()
+	ca, err := loadOrCreateCA(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ca.certificateFor("api.localhost"); err != nil {
+		t.Fatal(err)
+	}
+	diagnostics, err := diagnoseCA(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !diagnostics.healthy() {
+		t.Fatalf("healthy CA reported issues:\n%s", formatCADiagnostics(diagnostics))
+	}
+}
+
+func TestSystemRegistryExcludesPersonalSources(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.add("personal", "http://127.0.0.1:3000"); err != nil {
+		t.Fatal(err)
+	}
+	manager.enableSystemRegistry()
+	if _, ok := manager.route("personal"); ok {
+		t.Fatal("system registry must not expose personal manual routes")
 	}
 }
 

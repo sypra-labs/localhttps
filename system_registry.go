@@ -147,6 +147,9 @@ func (s systemSocketSource) List() []Route { return s.registry.List() }
 
 func (m *Manager) enableSystemRegistry() *systemServiceRegistry {
 	registry := newSystemServiceRegistry()
-	m.registry = newServiceRegistry(manualRouteSource{m}, systemSocketSource{registry}, unixSocketSource{m.dataDir}, leasedTCPSource{m})
+	// A system gateway deliberately forwards only peer-authenticated delegated
+	// sockets. Personal manual routes, TCP leases, and per-user discovery are
+	// separate trust domains and never become root gateway routes implicitly.
+	m.registry = newServiceRegistry(systemSocketSource{registry})
 	return registry
 }

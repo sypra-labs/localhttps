@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +22,9 @@ func openSystemControlSocket() (net.Listener, func(), bool, error) {
 	if err := os.Chmod(directory, 0755); err != nil {
 		return nil, nil, true, err
 	}
+	if err := verifySystemControlDirectory(directory); err != nil {
+		return nil, nil, true, err
+	}
 	if err := os.Remove(systemControlSocket); err != nil && !os.IsNotExist(err) {
 		return nil, nil, true, err
 	}
@@ -34,6 +38,23 @@ func openSystemControlSocket() (net.Listener, func(), bool, error) {
 		return nil, nil, true, err
 	}
 	return listener, func() { _ = listener.Close(); _ = os.Remove(systemControlSocket) }, true, nil
+}
+
+func verifySystemControlDirectory(directory string) error {
+	info, err := os.Lstat(directory)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("system control directory must be a real directory")
+	}
+	if !socketOwnedByUID(info, 0) {
+		return errors.New("system control directory must be owned by root")
+	}
+	if info.Mode().Perm()&0022 != 0 {
+		return errors.New("system control directory must not be writable by group or other users")
+	}
+	return nil
 }
 
 func peerUID(conn any) (uint32, bool) {

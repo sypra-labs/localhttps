@@ -8,7 +8,9 @@ import (
 )
 
 type runtimeState struct {
-	ControlPort int `json:"controlPort"`
+	ControlPort int    `json:"controlPort"`
+	PID         int    `json:"pid"`
+	Mode        string `json:"mode"`
 }
 
 func runtimeStatePath(dataDir string) string {
@@ -20,29 +22,27 @@ func saveRuntimeState(dataDir string, state runtimeState) error {
 	if err != nil {
 		return err
 	}
-	tmp := runtimeStatePath(dataDir) + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, runtimeStatePath(dataDir))
+	return writeConfigFile(runtimeStatePath(dataDir), b)
 }
 
 func controlPortForData(dataDir string) int {
-	b, err := os.ReadFile(runtimeStatePath(dataDir))
-	if err != nil {
-		return controlPort
-	}
 	var state runtimeState
-	if json.Unmarshal(b, &state) != nil || state.ControlPort < 1 || state.ControlPort > 65535 {
+	b, _, err := recoverConfigFile(runtimeStatePath(dataDir), func(content []byte) bool {
+		return json.Unmarshal(content, &state) == nil && state.ControlPort >= 1 && state.ControlPort <= 65535
+	})
+	if err != nil || b == nil || json.Unmarshal(b, &state) != nil || state.ControlPort < 1 || state.ControlPort > 65535 {
 		return controlPort
 	}
 	return state.ControlPort
 }
 
 func removeRuntimeState(dataDir string) error {
-	err := os.Remove(runtimeStatePath(dataDir))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	path := runtimeStatePath(dataDir)
+	var result error
+	for _, candidate := range []string{path, path + ".tmp", path + ".bak"} {
+		if err := os.Remove(candidate); err != nil && !errors.Is(err, os.ErrNotExist) {
+			result = errors.Join(result, err)
+		}
 	}
-	return err
+	return result
 }

@@ -8,6 +8,8 @@ func ensureSocketDirectory(path string) error {
 	return os.MkdirAll(path, 0700)
 }
 
+func verifySocketDirectory(path string) error { return ensureSocketDirectory(path) }
+
 func socketOwnedByCurrentUser(info os.FileInfo) bool {
 	return false
 }

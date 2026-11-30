@@ -12,8 +12,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
-	case "serve":
-		err = runServe(os.Args[2:])
+	case "daemon", "serve":
+		err = runDaemon(os.Args[2:])
 	case "start":
 		err = cliStart(os.Args[2:])
 	case "stop":
@@ -38,6 +38,8 @@ func main() {
 		err = printGuide()
 	case "trust":
 		err = cliTrust(os.Args[2:])
+	case "cert":
+		err = cliCertificate(os.Args[2:])
 	case "help", "--help", "-h":
 		printUsage()
 	default:

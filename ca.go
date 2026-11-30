@@ -26,6 +26,9 @@ type CA struct {
 	mu         sync.Mutex
 }
 
+const issuerRenewalWindow = 30 * 24 * time.Hour
+const leafRenewalWindow = 24 * time.Hour
+
 func pemEncode(typ string, b []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: b})
 }
@@ -62,6 +65,9 @@ func loadOrCreateCA(dataDir string) (*CA, error) {
 		key, ok := keyAny.(*ecdsa.PrivateKey)
 		if !ok {
 			return nil, errors.New("root key is not ECDSA")
+		}
+		if err := validateRootCA(cert, key); err != nil {
+			return nil, err
 		}
 		ca := &CA{cert: cert, key: key, dir: issuerDir}
 		if err := ca.loadOrCreateIssuer(); err != nil {
@@ -138,11 +144,13 @@ func (ca *CA) loadOrCreateIssuer() error {
 		if !ok {
 			return errors.New("namespace issuer key is not ECDSA")
 		}
-		if err := cert.CheckSignatureFrom(ca.cert); err != nil {
-			return errors.New("namespace issuer is not signed by the LocalHTTPS root CA")
+		if err := validateIssuerCA(cert, key, ca.cert); err != nil {
+			return err
 		}
-		ca.issuerCert, ca.issuerKey = cert, key
-		return nil
+		if time.Until(cert.NotAfter) > issuerRenewalWindow {
+			ca.issuerCert, ca.issuerKey = cert, key
+			return nil
+		}
 	}
 	if !errors.Is(certErr, os.ErrNotExist) || !errors.Is(keyErr, os.ErrNotExist) {
 		return errors.New("namespace issuer certificate and key must both exist or both be absent")
@@ -156,7 +164,15 @@ func (ca *CA) loadOrCreateIssuer() error {
 		return err
 	}
 	now := time.Now()
-	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: productName + " Namespace CA"}, NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(2, 0, 0), IsCA: true, BasicConstraintsValid: true, MaxPathLen: 0, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature, PermittedDNSDomainsCritical: true, PermittedDNSDomains: []string{".localhost"}}
+	expiresAt := now.AddDate(2, 0, 0)
+	rootLimit := ca.cert.NotAfter.Add(-24 * time.Hour)
+	if expiresAt.After(rootLimit) {
+		expiresAt = rootLimit
+	}
+	if !expiresAt.After(now.Add(leafRenewalWindow)) {
+		return errors.New("LocalHTTPS root CA expires too soon to renew its namespace issuer; replace and trust a new root explicitly")
+	}
+	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: productName + " Namespace CA"}, NotBefore: now.Add(-time.Hour), NotAfter: expiresAt, IsCA: true, BasicConstraintsValid: true, MaxPathLen: 0, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature, PermittedDNSDomainsCritical: true, PermittedDNSDomains: []string{".localhost"}}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
 	if err != nil {
 		return err
@@ -189,7 +205,7 @@ func (ca *CA) certificateFor(host string) (*tls.Certificate, error) {
 	}
 	certPath, keyPath := filepath.Join(ca.dir, safeCertificateName(host)+".crt"), filepath.Join(ca.dir, safeCertificateName(host)+".key")
 	if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil && len(cert.Certificate) > 0 {
-		if parsed, parseErr := x509.ParseCertificate(cert.Certificate[0]); parseErr == nil && parsed.CheckSignatureFrom(ca.issuerCert) == nil && time.Until(parsed.NotAfter) > 24*time.Hour {
+		if parsed, parseErr := x509.ParseCertificate(cert.Certificate[0]); parseErr == nil && parsed.CheckSignatureFrom(ca.issuerCert) == nil && parsed.VerifyHostname(host) == nil && time.Until(parsed.NotAfter) > leafRenewalWindow {
 			return &cert, nil
 		}
 	}
@@ -202,7 +218,15 @@ func (ca *CA) certificateFor(host string) (*tls.Certificate, error) {
 		return nil, err
 	}
 	now := time.Now()
-	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: host}, DNSNames: []string{host}, NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(0, 0, 30), KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	expiresAt := now.AddDate(0, 0, 30)
+	issuerLimit := ca.issuerCert.NotAfter.Add(-time.Hour)
+	if expiresAt.After(issuerLimit) {
+		expiresAt = issuerLimit
+	}
+	if !expiresAt.After(now.Add(time.Hour)) {
+		return nil, errors.New("namespace issuer expires too soon to mint a leaf certificate")
+	}
+	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: host}, DNSNames: []string{host}, NotBefore: now.Add(-time.Hour), NotAfter: expiresAt, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.issuerCert, &leafKey.PublicKey, ca.issuerKey)
 	if err != nil {
 		return nil, err
@@ -221,4 +245,49 @@ func (ca *CA) certificateFor(host string) (*tls.Certificate, error) {
 	}
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	return &cert, err
+}
+
+func validateRootCA(cert *x509.Certificate, key *ecdsa.PrivateKey) error {
+	if !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return errors.New("LocalHTTPS root certificate is not a signing CA")
+	}
+	if err := cert.CheckSignatureFrom(cert); err != nil {
+		return errors.New("LocalHTTPS root certificate self-signature is invalid")
+	}
+	if !publicKeysMatch(cert.PublicKey, &key.PublicKey) {
+		return errors.New("LocalHTTPS root certificate does not match its private key")
+	}
+	now := time.Now()
+	if now.Before(cert.NotBefore) {
+		return errors.New("LocalHTTPS root certificate is not valid yet")
+	}
+	if !now.Before(cert.NotAfter) {
+		return errors.New("LocalHTTPS root certificate has expired; create and explicitly trust a replacement root")
+	}
+	return nil
+}
+
+func validateIssuerCA(cert *x509.Certificate, key *ecdsa.PrivateKey, root *x509.Certificate) error {
+	if !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 || cert.MaxPathLen != 0 || !cert.MaxPathLenZero {
+		return errors.New("namespace issuer is not a constrained signing CA")
+	}
+	if !cert.PermittedDNSDomainsCritical || len(cert.PermittedDNSDomains) != 1 || cert.PermittedDNSDomains[0] != ".localhost" {
+		return errors.New("namespace issuer is not constrained to .localhost")
+	}
+	if err := cert.CheckSignatureFrom(root); err != nil {
+		return errors.New("namespace issuer is not signed by the LocalHTTPS root CA")
+	}
+	if !publicKeysMatch(cert.PublicKey, &key.PublicKey) {
+		return errors.New("namespace issuer certificate does not match its private key")
+	}
+	if time.Now().Before(cert.NotBefore) {
+		return errors.New("namespace issuer certificate is not valid yet")
+	}
+	return nil
+}
+
+func publicKeysMatch(first, second any) bool {
+	firstDER, firstErr := x509.MarshalPKIXPublicKey(first)
+	secondDER, secondErr := x509.MarshalPKIXPublicKey(second)
+	return firstErr == nil && secondErr == nil && string(firstDER) == string(secondDER)
 }

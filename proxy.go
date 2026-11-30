@@ -11,6 +11,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+)
+
+const (
+	proxyDialTimeout           = 5 * time.Second
+	proxyTLSHandshakeTimeout   = 5 * time.Second
+	proxyResponseHeaderTimeout = 20 * time.Second
+	proxyIdleConnectionTimeout = 90 * time.Second
+	proxyCacheIdleTTL          = 5 * time.Minute
 )
 
 func hostWithoutPort(host string) string {
@@ -40,17 +49,24 @@ type gateway struct {
 	ca               *CA
 	csrf             string
 	dashboardEnabled bool
+	health           *daemonHealth
 	proxies          *proxyManager
 	proxyMu          sync.Mutex
 }
 
 type proxyManager struct {
 	mu      sync.Mutex
-	proxies map[string]*httputil.ReverseProxy
+	proxies map[string]proxyEntry
+}
+
+type proxyEntry struct {
+	proxy     *httputil.ReverseProxy
+	transport http.RoundTripper
+	lastUsed  time.Time
 }
 
 func newProxyManager() *proxyManager {
-	return &proxyManager{proxies: map[string]*httputil.ReverseProxy{}}
+	return &proxyManager{proxies: map[string]proxyEntry{}}
 }
 
 func (g *gateway) proxyManager() *proxyManager {
@@ -69,18 +85,20 @@ func (m *proxyManager) proxyFor(route Route) (*httputil.ReverseProxy, error) {
 	if route.SocketUID != nil {
 		key = fmt.Sprintf("%s#uid=%d", route.Upstream, *route.SocketUID)
 	}
-	if proxy, ok := m.proxies[key]; ok {
-		return proxy, nil
+	if entry, ok := m.proxies[key]; ok {
+		entry.lastUsed = time.Now()
+		m.proxies[key] = entry
+		return entry.proxy, nil
 	}
 	target, err := validateUpstream(route.Upstream)
 	if err != nil {
 		return nil, err
 	}
-	transport := http.DefaultTransport
+	transport := configuredProxyTransport()
 	if target.Scheme == "http+unix" {
 		socketPath := target.Path
 		target = &url.URL{Scheme: "http", Host: "localhost"}
-		unixTransport := http.DefaultTransport.(*http.Transport).Clone()
+		unixTransport := configuredProxyTransport()
 		expectedUID := route.SocketUID
 		unixTransport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
 			info, err := os.Lstat(socketPath)
@@ -120,13 +138,74 @@ func (m *proxyManager) proxyFor(route Route) (*httputil.ReverseProxy, error) {
 			http.Error(rw, "Upstream unavailable: "+err.Error(), http.StatusBadGateway)
 		},
 	}
-	m.proxies[key] = proxy
+	m.proxies[key] = proxyEntry{proxy: proxy, transport: transport, lastUsed: time.Now()}
 	return proxy, nil
+}
+
+func configuredProxyTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: proxyDialTimeout, KeepAlive: 30 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = proxyTLSHandshakeTimeout
+	transport.ResponseHeaderTimeout = proxyResponseHeaderTimeout
+	transport.IdleConnTimeout = proxyIdleConnectionTimeout
+	transport.MaxIdleConns = 100
+	transport.MaxIdleConnsPerHost = 10
+	return transport
+}
+
+func (m *proxyManager) cleanup(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, entry := range m.proxies {
+		if now.Sub(entry.lastUsed) < proxyCacheIdleTTL {
+			continue
+		}
+		closeIdleTransport(entry.transport)
+		delete(m.proxies, key)
+	}
+}
+
+func (m *proxyManager) close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, entry := range m.proxies {
+		closeIdleTransport(entry.transport)
+		delete(m.proxies, key)
+	}
+}
+
+func closeIdleTransport(transport http.RoundTripper) {
+	if closer, ok := transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+func (m *proxyManager) watch(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	defer m.close()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			m.cleanup(now)
+		}
+	}
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := hostWithoutPort(r.Host)
 	if host == dashboardHost {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			health := g.health
+			if health == nil {
+				health = newDaemonHealth()
+				health.ready.Store(true)
+			}
+			health.serve(w, r)
+			return
+		}
 		if !g.dashboardEnabled {
 			http.NotFound(w, r)
 			return

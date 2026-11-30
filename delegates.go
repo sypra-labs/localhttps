@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -29,12 +28,15 @@ func tokenHash(token string) string {
 }
 
 func (m *Manager) loadDelegates() error {
-	b, err := os.ReadFile(filepath.Join(m.dataDir, "delegates.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	b, _, err := recoverConfigFile(filepath.Join(m.dataDir, "delegates.json"), func(content []byte) bool {
+		var candidate delegateState
+		return json.Unmarshal(content, &candidate) == nil
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("recover delegates: %w", err)
+	}
+	if b == nil {
+		return nil
 	}
 	var state delegateState
 	if err := json.Unmarshal(b, &state); err != nil {
@@ -51,11 +53,7 @@ func (m *Manager) saveDelegatesLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(m.dataDir, "delegates.json.tmp")
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(m.dataDir, "delegates.json"))
+	return writeConfigFile(filepath.Join(m.dataDir, "delegates.json"), b)
 }
 
 func (m *Manager) createDelegate(name string) (delegate, string, error) {
