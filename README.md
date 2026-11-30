@@ -27,9 +27,11 @@ By default, LocalHTTPS binds loopback port 80 and permanently redirects `*.local
 
 ### Built-in CA and TLS termination
 
-LocalHTTPS creates one private root CA per user installation and keeps its key in the local configuration directory. TLS is terminated by LocalHTTPS on the loopback HTTPS listener; the proxied connection to the configured loopback upstream stays HTTP or HTTPS exactly as configured.
+LocalHTTPS creates one private root CA per user installation and keeps its key in the local configuration directory. Each LocalHTTPS namespace receives its own intermediate CA, signed by that root and name-constrained to `.localhost`; the intermediate cannot issue certificates outside that namespace's local-hostname boundary. TLS is terminated by LocalHTTPS on the loopback HTTPS listener; the proxied connection to the configured loopback upstream stays HTTP or HTTPS exactly as configured.
 
-Leaf certificates are not shared wildcard certificates. When a browser first requests `app.localhost` through TLS/SNI, LocalHTTPS mints an exact certificate for that host, serves the leaf plus its local CA chain, and caches it locally for up to 30 days. The root CA must be trusted once on the development machine with `localhttps trust` before browsers will accept those on-demand certificates.
+Leaf certificates are not shared wildcard certificates. When a browser first requests `app.localhost` through TLS/SNI, LocalHTTPS mints an exact certificate for that host, serves the leaf, constrained intermediate, and local root chain, and caches it locally for up to 30 days. The root CA must be trusted once on the development machine with `localhttps trust` before browsers will accept those on-demand certificates.
+
+When upgrading an existing LocalHTTPS installation, its trusted root remains valid. On the next request, cached direct-root leaf certificates are automatically reissued through the constrained intermediate.
 
 ## Install from GitHub
 
@@ -191,7 +193,27 @@ LOCALHTTPS_NAMESPACE=team-a localhttps start
 LOCALHTTPS_NAMESPACE=team-a localhttps socket-dir
 ```
 
-Each namespace has its own CA, control token, socket directory, route store, and discovery registry. If multiple namespaces run at the same time, give each service distinct HTTPS, HTTP, and control ports with `localhttps start --port ... --http-port ... --control-port ...`.
+Each namespace has its own constrained intermediate CA, control token, socket directory, route store, and discovery registry; the per-user root CA stays the common trust anchor. If multiple namespaces run at the same time, give each service distinct HTTPS, HTTP, and control ports with `localhttps start --port ... --http-port ... --control-port ...`.
+
+### Delegating route management
+
+The namespace owner can create a revocable, route-management delegate token:
+
+```sh
+localhttps delegate create teammate
+```
+
+The command prints the token once. A delegate uses it from their own account without access to the owner's CA key or primary control token:
+
+```sh
+LOCALHTTPS_DELEGATION_TOKEN=<shared-token> \
+LOCALHTTPS_CONTROL_PORT=49543 \
+localhttps expose api --to http://127.0.0.1:3000
+```
+
+Delegate tokens can list, add, remove, and announce routes in that namespace. They cannot trust certificates, stop the daemon, create further delegates, or access CA private keys. Owners can inspect and revoke access with `localhttps delegate list` and `localhttps delegate revoke teammate`.
+
+Delegated manual route management requires a daemon running in the default `both` or explicit `cli` mode. Leased TCP announcements work in every mode because their local registry endpoint remains authenticated and available.
 
 ## CLI
 
@@ -202,6 +224,7 @@ localhttps stop
 localhttps status
 localhttps expose <name> --to http://127.0.0.1:8081
 localhttps announce <name> --to http://127.0.0.1:3000 [--lease 30s] [--keepalive]
+localhttps delegate <create|list|revoke> [name]
 localhttps list
 localhttps remove <name>
 localhttps socket-dir
@@ -219,6 +242,7 @@ Route names must be lowercase DNS labels, such as `test`, `api`, or `my-app`. `l
 - On Unix, `http+unix:///absolute/path.sock` upstreams are supported in addition to loopback TCP URLs.
 - On Unix, `<name>.sock` files in LocalHTTPS's private socket directory are lazily discovered as `<name>.localhost` routes.
 - TCP discovery requires an authenticated, lease-based self-registration; arbitrary listening ports are never scanned.
+- Delegates receive revocable route-management tokens; CA keys and lifecycle controls remain owner-only.
 - The local CA has a unique root per installation. Leaf certificates last 30 days and renew automatically.
 - This is a development tool, not an internet-facing reverse proxy.
 

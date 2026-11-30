@@ -27,17 +27,18 @@ type persistedState struct {
 }
 
 type Manager struct {
-	mu       sync.RWMutex
-	dataDir  string
-	state    persistedState
-	services map[string]discoveredService
+	mu        sync.RWMutex
+	dataDir   string
+	state     persistedState
+	services  map[string]discoveredService
+	delegates map[string]delegate
 }
 
 func newManager(dataDir string) (*Manager, error) {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, err
 	}
-	m := &Manager{dataDir: dataDir, state: persistedState{Routes: map[string]Route{}}, services: map[string]discoveredService{}}
+	m := &Manager{dataDir: dataDir, state: persistedState{Routes: map[string]Route{}}, services: map[string]discoveredService{}, delegates: map[string]delegate{}}
 	if runtime.GOOS != "windows" {
 		if err := os.MkdirAll(socketDirectory(dataDir), 0700); err != nil {
 			return nil, err
@@ -54,6 +55,9 @@ func newManager(dataDir string) (*Manager, error) {
 	}
 	if m.state.Routes == nil {
 		m.state.Routes = map[string]Route{}
+	}
+	if err := m.loadDelegates(); err != nil {
+		return nil, err
 	}
 	return m, nil
 }

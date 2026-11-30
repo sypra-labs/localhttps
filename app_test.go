@@ -275,6 +275,64 @@ func TestCAMintsDistinctCertificatesForEachHost(t *testing.T) {
 	if firstCert.SerialNumber.Cmp(secondCert.SerialNumber) == 0 {
 		t.Fatal("different hosts received the same leaf certificate")
 	}
+	if err := firstCert.CheckSignatureFrom(ca.issuerCert); err != nil {
+		t.Fatalf("leaf is not signed by the namespace issuer: %v", err)
+	}
+	if err := ca.issuerCert.CheckSignatureFrom(ca.cert); err != nil {
+		t.Fatalf("issuer is not signed by the root: %v", err)
+	}
+	if got, want := ca.issuerCert.PermittedDNSDomains, []string{".localhost"}; !slices.Equal(got, want) {
+		t.Fatalf("issuer permitted DNS names = %v, want %v", got, want)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.cert)
+	intermediates := x509.NewCertPool()
+	intermediates.AddCert(ca.issuerCert)
+	if _, err := firstCert.Verify(x509.VerifyOptions{DNSName: "first.localhost", Roots: roots, Intermediates: intermediates}); err != nil {
+		t.Fatalf("constrained chain did not verify: %v", err)
+	}
+}
+
+func TestDelegateCanManageRoutesButNotLifecycle(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, delegateToken, err := manager.createDelegate("teammate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	handler := controlHandler(manager, "owner-token", true, lifecycleControl{mode: "both", namespace: "default", stop: func() { close(stopped) }})
+	add := httptest.NewRequest(http.MethodPost, "/v1/routes", strings.NewReader(`{"name":"api","upstream":"http://127.0.0.1:3000"}`))
+	add.Header.Set("Authorization", "Bearer "+delegateToken)
+	addResponse := httptest.NewRecorder()
+	handler.ServeHTTP(addResponse, add)
+	if addResponse.Code != http.StatusCreated {
+		t.Fatalf("delegate route add status = %d, want %d: %s", addResponse.Code, http.StatusCreated, addResponse.Body.String())
+	}
+	stop := httptest.NewRequest(http.MethodPost, "/v1/lifecycle/stop", nil)
+	stop.Header.Set("Authorization", "Bearer "+delegateToken)
+	stopResponse := httptest.NewRecorder()
+	handler.ServeHTTP(stopResponse, stop)
+	if stopResponse.Code != http.StatusForbidden {
+		t.Fatalf("delegate stop status = %d, want %d", stopResponse.Code, http.StatusForbidden)
+	}
+	select {
+	case <-stopped:
+		t.Fatal("delegate should not stop the daemon")
+	default:
+	}
+	if err := manager.removeDelegate("teammate"); err != nil {
+		t.Fatal(err)
+	}
+	list := httptest.NewRequest(http.MethodGet, "/v1/routes", nil)
+	list.Header.Set("Authorization", "Bearer "+delegateToken)
+	listResponse := httptest.NewRecorder()
+	handler.ServeHTTP(listResponse, list)
+	if listResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked delegate status = %d, want %d", listResponse.Code, http.StatusUnauthorized)
+	}
 }
 
 func TestGatewayServesTLSAndProxiesRoute(t *testing.T) {

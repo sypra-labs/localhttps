@@ -47,7 +47,10 @@ type lifecycleControl struct {
 
 func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle lifecycleControl) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+token {
+		credential := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		owner := credential == token
+		isDelegate := !owner && m.isDelegateToken(credential)
+		if !owner && !isDelegate {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -56,8 +59,38 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/lifecycle/status":
 			_ = json.NewEncoder(w).Encode(serviceInfo{Status: "running", Mode: lifecycle.mode, Namespace: lifecycle.namespace})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/lifecycle/stop":
+			if !owner {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
 			w.WriteHeader(http.StatusAccepted)
 			go lifecycle.stop()
+		case owner && r.Method == http.MethodGet && r.URL.Path == "/v1/delegates":
+			_ = json.NewEncoder(w).Encode(m.delegatesList())
+		case owner && r.Method == http.MethodPost && r.URL.Path == "/v1/delegates":
+			var request struct {
+				Name string `json:"name"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			entry, rawToken, err := m.createDelegate(request.Name)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(struct {
+				delegate
+				Token string `json:"token"`
+			}{delegate: entry, Token: rawToken})
+		case owner && r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/delegates/"):
+			if err := m.removeDelegate(strings.TrimPrefix(r.URL.Path, "/v1/delegates/")); err != nil {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/services":
 			var request struct {
 				Name         string `json:"name"`

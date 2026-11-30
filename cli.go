@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -32,11 +33,22 @@ func controlRequest(method, path string, body io.Reader) (*http.Response, error)
 	if err != nil {
 		return nil, err
 	}
-	token, err := ensureToken(dataDir)
-	if err != nil {
-		return nil, err
+	token := strings.TrimSpace(os.Getenv("LOCALHTTPS_DELEGATION_TOKEN"))
+	if token == "" {
+		token, err = ensureToken(dataDir)
+		if err != nil {
+			return nil, err
+		}
 	}
-	req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", controlPortForData(dataDir), path), body)
+	port := controlPortForData(dataDir)
+	if configuredPort := strings.TrimSpace(os.Getenv("LOCALHTTPS_CONTROL_PORT")); configuredPort != "" {
+		parsed, err := strconv.Atoi(configuredPort)
+		if err != nil || parsed < 1 || parsed > 65535 {
+			return nil, errors.New("LOCALHTTPS_CONTROL_PORT must be a valid port")
+		}
+		port = parsed
+	}
+	req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), body)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +164,74 @@ func cliAnnounce(args []string) error {
 	return nil
 }
 
+func cliDelegate(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: localhttps delegate <create|list|revoke> [name]")
+	}
+	switch args[0] {
+	case "create":
+		if len(args) != 2 {
+			return errors.New("usage: localhttps delegate create <name>")
+		}
+		body, _ := json.Marshal(map[string]string{"name": args[1]})
+		resp, err := controlRequest(http.MethodPost, "/v1/delegates", strings.NewReader(string(body)))
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			message, _ := io.ReadAll(resp.Body)
+			return errors.New(strings.TrimSpace(string(message)))
+		}
+		var result struct {
+			Name  string `json:"name"`
+			Token string `json:"token"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			return err
+		}
+		fmt.Printf("Delegate %s created. Share this token once: %s\n", result.Name, result.Token)
+		return nil
+	case "list":
+		if len(args) != 1 {
+			return errors.New("usage: localhttps delegate list")
+		}
+		resp, err := controlRequest(http.MethodGet, "/v1/delegates", nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			message, _ := io.ReadAll(resp.Body)
+			return errors.New(strings.TrimSpace(string(message)))
+		}
+		var entries []delegate
+		if err := json.NewDecoder(resp.Body).Decode(&entries); err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			fmt.Printf("%s\t%s\n", entry.Name, entry.CreatedAt.Format(time.RFC3339))
+		}
+		return nil
+	case "revoke":
+		if len(args) != 2 {
+			return errors.New("usage: localhttps delegate revoke <name>")
+		}
+		resp, err := controlRequest(http.MethodDelete, "/v1/delegates/"+url.PathEscape(args[1]), nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			message, _ := io.ReadAll(resp.Body)
+			return errors.New(strings.TrimSpace(string(message)))
+		}
+		return nil
+	default:
+		return errors.New("usage: localhttps delegate <create|list|revoke> [name]")
+	}
+}
+
 func announceService(name, upstream string, lease time.Duration) error {
 	body, err := json.Marshal(map[string]any{"name": name, "upstream": upstream, "leaseSeconds": int(lease.Seconds())})
 	if err != nil {
@@ -222,6 +302,7 @@ Usage:
   localhttps status
   localhttps expose <name> --to http://127.0.0.1:8081
   localhttps announce <name> --to http://127.0.0.1:3000 [--lease 30s] [--keepalive]
+  localhttps delegate <create|list|revoke> [name]
   localhttps list
   localhttps remove <name>
   localhttps socket-dir

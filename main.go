@@ -24,6 +24,8 @@ func main() {
 		err = cliExpose(os.Args[2:])
 	case "announce":
 		err = cliAnnounce(os.Args[2:])
+	case "delegate":
+		err = cliDelegate(os.Args[2:])
 	case "list":
 		err = cliList()
 	case "remove":
