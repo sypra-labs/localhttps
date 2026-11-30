@@ -136,7 +136,7 @@ https://localhost:PORT
 http+unix:///absolute/path/service.sock   (macOS and Linux only)
 ```
 
-LAN and public-IP upstreams are rejected.
+TCP upstreams must be loopback addresses; LAN and public-IP TCP upstreams are rejected. Unix-socket upstreams may use any absolute socket path on macOS and Linux. In personal mode, the socket must be owned by the LocalHTTPS user; Linux system mode verifies the delegated user's socket ownership.
 
 ## Data locations
 
@@ -182,9 +182,9 @@ On macOS and Linux, an application can bind a socket in LocalHTTPS's private soc
 localhttps socket-dir
 ```
 
-If that command prints `/path/to/sockets`, bind the application to `/path/to/sockets/api.sock`. LocalHTTPS maps it to `https://api.localhost`.
+If that command prints `/path/to/sockets`, bind the application to `/path/to/sockets/api.sock`. LocalHTTPS maps it to `https://api.localhost` when that hostname is requested.
 
-The directory is owner-only. Discovery verifies the directory, socket type, and socket owner for every lookup. It performs a liveness connection at most once every two seconds; Linux also validates the connected server's peer UID. A manual route with the same name takes precedence.
+The directory is owner-only. Socket discovery does not create a persistent registry entry or probe sockets in the background. For each request, LocalHTTPS verifies the directory, socket type, and socket owner, then performs the actual upstream dial. Linux also validates the connected server's peer UID. A manual route or active TCP lease with the same name takes precedence. Direct socket routes do not appear in `localhttps list` or the dashboard until you create a manual route for them.
 
 ## TCP lease discovery
 
@@ -243,7 +243,7 @@ Each user registers a Unix socket that they own:
 localhttps system-register api --socket /run/user/1000/api.sock
 ```
 
-The resulting route is username-qualified, for example `https://alice--api.localhost`. The gateway verifies socket ownership when registering and before forwarding. It also verifies the connected Unix peer UID before opening a new upstream connection.
+The resulting route is username-qualified, for example `https://api.alice.localhost`. The gateway verifies socket ownership when registering and before forwarding. It also verifies the connected Unix peer UID before opening a new upstream connection.
 
 The Linux account name must already be a lowercase DNS label (letters, digits, and internal hyphens) because it becomes part of the hostname.
 
@@ -253,11 +253,25 @@ For a user-owned local router, delegate the entire username namespace once:
 localhttps system-delegate --socket /run/user/1000/localhttps-router.sock
 ```
 
-After delegation, `https://alice--api.localhost` and any other valid `alice--NAME.localhost` hostname are forwarded to that socket. LocalHTTPS rewrites the upstream `Host` header to `NAME.localhost`, so the user-owned router receives the ordinary service hostname. Revoke the namespace with:
+After delegation, `https://api.alice.localhost` and any other valid `NAME.alice.localhost` hostname are forwarded to that socket. LocalHTTPS rewrites the upstream `Host` header to `NAME.localhost`, so the user-owned router receives the ordinary service hostname. Revoke the namespace with:
 
 ```sh
 localhttps system-delegate --remove
 ```
+
+### Delegating to a personal LocalHTTPS router
+
+On Linux, a personal daemon exposes an owner-only Unix router socket. This lets the Linux system gateway forward a user's delegated namespace into the same service-resolution pipeline that personal mode uses for manual routes, TCP leases, and direct socket discovery.
+
+Start the personal daemon with ports that do not conflict with the system gateway. For example, as `alice`:
+
+```sh
+localhttps start --port 8443 --http-port 0 --control-port 49544
+localhttps expose api --to http://127.0.0.1:3000
+localhttps system-delegate --personal
+```
+
+The system gateway serves `https://api.alice.localhost` on its own HTTPS port. It forwards that request to Alice's private router socket and rewrites the router-facing host to `api.localhost`; Alice's personal daemon then resolves `api` normally. The personal router socket path can be inspected with `localhttps router-socket`.
 
 The system root certificate is published at `/etc/localhttps/root-ca.crt`. Each desktop user must trust it:
 
@@ -332,6 +346,7 @@ Removal does not delete the old certificate from operating-system or browser tru
 - Upstream proxy transports have bounded dial, TLS-handshake, response-header, and idle-connection timeouts.
 - Idle proxy cache entries are removed after five minutes.
 - During shutdown, the daemon marks itself unready and allows in-flight HTTP requests up to five seconds to complete.
+- Browser and control API errors use generic responses; operation context and underlying errors are written to the daemon log.
 
 ## Command reference
 
@@ -346,15 +361,16 @@ localhttps list
 localhttps remove NAME
 localhttps announce NAME --to LOOPBACK_URL [--lease DURATION] [--keepalive]
 localhttps socket-dir
+localhttps router-socket
 localhttps delegate create|list|revoke [NAME]
 localhttps trust [--system]
 localhttps trust-guide
 localhttps cert <init|install|diagnose|status|renew-issuer|rotate-root|remove> [--system] [--confirm]
 localhttps system-register NAME --socket ABSOLUTE_SOCKET_PATH
-localhttps system-delegate --socket ABSOLUTE_SOCKET_PATH | --remove
+localhttps system-delegate --socket ABSOLUTE_SOCKET_PATH | --personal | --remove
 ```
 
-`system-register` and `trust --system` are Linux system-mode commands. `socket-dir` and `http+unix` upstreams require macOS or Linux.
+`system-register`, `system-delegate`, and `trust --system` are Linux system-mode commands. `socket-dir`, `router-socket`, and `http+unix` upstreams require macOS or Linux.
 
 ## Troubleshooting
 

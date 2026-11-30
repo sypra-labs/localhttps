@@ -12,11 +12,11 @@ import (
 func (g *gateway) dashboard(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			respondError(w, http.StatusBadRequest, "parse dashboard form", err)
 			return
 		}
 		if r.Form.Get("csrf") != g.csrf {
-			http.Error(w, "invalid form token", http.StatusForbidden)
+			respondError(w, http.StatusForbidden, "validate dashboard CSRF token", nil)
 			return
 		}
 		var err error
@@ -86,7 +86,7 @@ func (g *gateway) dashboard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			respondError(w, http.StatusBadRequest, "dashboard operation "+r.URL.Path, err)
 			return
 		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)

@@ -209,7 +209,7 @@ func (ca *CA) certificateFor(host string) (*tls.Certificate, error) {
 	ca.mu.Lock()
 	defer ca.mu.Unlock()
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if host != dashboardHost && (!strings.HasSuffix(host, ".localhost") || !validName(strings.TrimSuffix(host, ".localhost"))) {
+	if host != dashboardHost && (!strings.HasSuffix(host, ".localhost") || !validHostnamePrefix(strings.TrimSuffix(host, ".localhost"))) {
 		return nil, errors.New("unrecognized local hostname")
 	}
 	certPath, keyPath := filepath.Join(ca.dir, safeCertificateName(host)+".crt"), filepath.Join(ca.dir, safeCertificateName(host)+".key")

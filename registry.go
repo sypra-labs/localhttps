@@ -1,11 +1,6 @@
 package main
 
-import (
-	"net"
-	"sort"
-	"sync"
-	"time"
-)
+import "sort"
 
 // ServiceSource contributes routes to the gateway. Sources are ordered: the
 // first successful lookup wins, allowing explicit routes to override discovery.
@@ -69,71 +64,6 @@ func (s manualRouteSource) List() []Route {
 		routes = append(routes, route)
 	}
 	return routes
-}
-
-type socketCheck struct {
-	checkedAt time.Time
-	live      bool
-}
-
-type unixSocketSource struct {
-	dataDir string
-	mu      sync.Mutex
-	checks  map[string]socketCheck
-}
-
-const discoveryProbeInterval = 2 * time.Second
-const discoveryProbeTimeout = 250 * time.Millisecond
-
-func newUnixSocketSource(dataDir string) *unixSocketSource {
-	return &unixSocketSource{dataDir: dataDir, checks: map[string]socketCheck{}}
-}
-
-func (*unixSocketSource) Name() string { return "unix-socket" }
-
-func (s *unixSocketSource) Lookup(name string) (Route, bool) {
-	route, ok := socketRoute(s.dataDir, name)
-	if !ok || !s.socketLive(route) {
-		return Route{}, false
-	}
-	return route, true
-}
-
-func (s *unixSocketSource) List() []Route {
-	routes := socketRoutes(s.dataDir)
-	live := routes[:0]
-	for _, route := range routes {
-		if s.socketLive(route) {
-			live = append(live, route)
-		}
-	}
-	return live
-}
-
-func (s *unixSocketSource) socketLive(route Route) bool {
-	now := time.Now()
-	s.mu.Lock()
-	if check, ok := s.checks[route.Upstream]; ok && now.Sub(check.checkedAt) < discoveryProbeInterval {
-		s.mu.Unlock()
-		return check.live
-	}
-	s.mu.Unlock()
-	target, err := validateUpstream(route.Upstream)
-	live := err == nil && target.Scheme == "http+unix" && route.SocketUID != nil && probeSocket(target.Path, *route.SocketUID)
-	s.mu.Lock()
-	s.checks[route.Upstream] = socketCheck{checkedAt: now, live: live}
-	s.mu.Unlock()
-	return live
-}
-
-func probeSocket(path string, expectedUID uint32) bool {
-	connection, err := net.DialTimeout("unix", path, discoveryProbeTimeout)
-	if err != nil {
-		return false
-	}
-	verified := verifyConnectedSocketOwner(connection, expectedUID) == nil
-	_ = connection.Close()
-	return verified
 }
 
 type leasedTCPSource struct{ manager *Manager }

@@ -32,6 +32,8 @@ func main() {
 		err = cliRemove(os.Args[2:])
 	case "socket-dir":
 		err = cliSocketDir(os.Args[2:])
+	case "router-socket":
+		err = cliRouterSocket(os.Args[2:])
 	case "system-register":
 		err = cliSystemRegister(os.Args[2:])
 	case "system-delegate":

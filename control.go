@@ -51,7 +51,7 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 		owner := credential == token
 		isDelegate := !owner && m.isDelegateToken(credential)
 		if !owner && !isDelegate {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			respondError(w, http.StatusUnauthorized, "authenticate control request", nil)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -60,7 +60,7 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 			_ = json.NewEncoder(w).Encode(serviceInfo{Status: "running", Mode: lifecycle.mode, Namespace: lifecycle.namespace})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/lifecycle/stop":
 			if !owner {
-				http.Error(w, "forbidden", http.StatusForbidden)
+				respondError(w, http.StatusForbidden, "stop control request", nil)
 				return
 			}
 			w.WriteHeader(http.StatusAccepted)
@@ -72,12 +72,12 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 				Name string `json:"name"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				respondError(w, http.StatusBadRequest, "decode delegate creation", err)
 				return
 			}
 			entry, rawToken, err := m.createDelegate(request.Name)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				respondError(w, http.StatusBadRequest, "create delegate", err)
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
@@ -87,7 +87,7 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 			}{delegate: entry, Token: rawToken})
 		case owner && r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/delegates/"):
 			if err := m.removeDelegate(strings.TrimPrefix(r.URL.Path, "/v1/delegates/")); err != nil {
-				http.Error(w, err.Error(), http.StatusNotFound)
+				respondError(w, http.StatusNotFound, "remove delegate", err)
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -100,12 +100,12 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 				LeaseSeconds int    `json:"leaseSeconds"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				respondError(w, http.StatusBadRequest, "decode service announcement", err)
 				return
 			}
 			service, err := m.announceService(request.Name, request.Upstream, time.Duration(request.LeaseSeconds)*time.Second)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				respondError(w, http.StatusBadRequest, "announce service", err)
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
@@ -121,19 +121,19 @@ func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle life
 				Upstream string `json:"upstream"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-				http.Error(w, err.Error(), 400)
+				respondError(w, http.StatusBadRequest, "decode route creation", err)
 				return
 			}
 			route, err := m.add(request.Name, request.Upstream)
 			if err != nil {
-				http.Error(w, err.Error(), 400)
+				respondError(w, http.StatusBadRequest, "create route", err)
 				return
 			}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(route)
 		case routesEnabled && r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/routes/"):
 			if err := m.remove(strings.TrimPrefix(r.URL.Path, "/v1/routes/")); err != nil {
-				http.Error(w, err.Error(), http.StatusNotFound)
+				respondError(w, http.StatusNotFound, "remove route", err)
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)

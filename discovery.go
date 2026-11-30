@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	defaultServiceLease = 30 * time.Second
-	maxServiceLease     = 5 * time.Minute
+	defaultServiceLease  = 30 * time.Second
+	maxServiceLease      = 5 * time.Minute
+	serviceProbeInterval = 2 * time.Second
+	serviceProbeTimeout  = 250 * time.Millisecond
 )
 
 type discoveredService struct {
@@ -94,7 +96,7 @@ func (m *Manager) validServiceLocked(name string, now time.Time) (discoveredServ
 		delete(m.services, name)
 		return discoveredService{}, false
 	}
-	if !service.CheckedAt.IsZero() && now.Sub(service.CheckedAt) < discoveryProbeInterval {
+	if !service.CheckedAt.IsZero() && now.Sub(service.CheckedAt) < serviceProbeInterval {
 		return service, true
 	}
 	target, err := validateUpstream(service.Upstream)
@@ -122,7 +124,7 @@ func probeTCP(target *url.URL) bool {
 			port = "80"
 		}
 	}
-	connection, err := net.DialTimeout("tcp", net.JoinHostPort(target.Hostname(), port), discoveryProbeTimeout)
+	connection, err := net.DialTimeout("tcp", net.JoinHostPort(target.Hostname(), port), serviceProbeTimeout)
 	if err != nil {
 		return false
 	}

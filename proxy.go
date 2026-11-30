@@ -170,7 +170,7 @@ func (m *proxyManager) proxyFor(route Route) (*httputil.ReverseProxy, error) {
 			}
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
-			http.Error(rw, "Upstream unavailable: "+err.Error(), http.StatusBadGateway)
+			respondError(rw, http.StatusBadGateway, "proxy "+route.Name, err)
 		},
 	}
 	m.proxies[key] = proxyEntry{proxy: proxy, transport: transport, lastUsed: time.Now()}
@@ -254,12 +254,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	route, ok := g.manager.route(strings.TrimSuffix(host, ".localhost"))
 	if !ok {
-		http.Error(w, "No LocalHTTPS mapping for "+host, http.StatusNotFound)
+		respondError(w, http.StatusNotFound, "resolve route "+host, errors.New("no route mapping"))
 		return
 	}
 	proxy, err := g.proxyManager().proxyFor(route)
 	if err != nil {
-		http.Error(w, "Invalid configured upstream", http.StatusBadGateway)
+		respondError(w, http.StatusBadGateway, "configure proxy for "+route.Name, err)
 		return
 	}
 	proxy.ServeHTTP(w, r)

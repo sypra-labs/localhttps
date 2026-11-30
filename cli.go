@@ -279,6 +279,21 @@ func cliSocketDir(args []string) error {
 	return nil
 }
 
+func cliRouterSocket(args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: localhttps router-socket")
+	}
+	if runtime.GOOS == "windows" {
+		return errors.New("personal router sockets are unavailable on Windows")
+	}
+	dataDir, err := dataDirectory()
+	if err != nil {
+		return err
+	}
+	fmt.Println(routerSocketPath(dataDir))
+	return nil
+}
+
 func cliSystemRegister(args []string) error {
 	fs := flag.NewFlagSet("system-register", flag.ContinueOnError)
 	socketPath := fs.String("socket", "", "absolute Unix-domain socket path")
@@ -324,12 +339,23 @@ func cliSystemRegister(args []string) error {
 func cliSystemDelegate(args []string) error {
 	fs := flag.NewFlagSet("system-delegate", flag.ContinueOnError)
 	socketPath := fs.String("socket", "", "absolute Unix-domain socket path")
+	personal := fs.Bool("personal", false, "delegate to this user's running LocalHTTPS router socket")
 	remove := fs.Bool("remove", false, "revoke this user's delegated hostname namespace")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || (*remove && *socketPath != "") || (!*remove && *socketPath == "") {
-		return errors.New("usage: localhttps system-delegate --socket /absolute/path.sock | --remove")
+	if fs.NArg() != 0 || (*remove && (*socketPath != "" || *personal)) || (!*remove && (*socketPath == "") == (*personal)) {
+		return errors.New("usage: localhttps system-delegate --socket /absolute/path.sock | --personal | --remove")
+	}
+	if *personal {
+		if runtime.GOOS == "windows" {
+			return errors.New("personal router sockets are unavailable on Windows")
+		}
+		dataDir, err := dataDirectory()
+		if err != nil {
+			return err
+		}
+		*socketPath = routerSocketPath(dataDir)
 	}
 	client, ok := systemControlClient()
 	if !ok {
@@ -549,8 +575,9 @@ Usage:
   localhttps list
   localhttps remove <name>
   localhttps socket-dir
+  localhttps router-socket
   localhttps system-register <name> --socket /absolute/path.sock
-  localhttps system-delegate --socket /absolute/path.sock | --remove
+  localhttps system-delegate --socket /absolute/path.sock | --personal | --remove
   localhttps trust [--system]
   localhttps cert <init|install|diagnose|status|renew-issuer|rotate-root|remove> [--system] [--confirm]
   localhttps trust-guide

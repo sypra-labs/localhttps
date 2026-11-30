@@ -109,7 +109,11 @@ func runDaemon(args []string) error {
 	health := newDaemonHealth()
 	gateway := &gateway{manager: manager, ca: ca, csrf: csrf, stop: stop, dashboardEnabled: interfaceMode != "cli" && interfaceMode != "system", health: health}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		return gateway.certificateFor(info.ServerName)
+		certificate, err := gateway.certificateFor(info.ServerName)
+		if err != nil {
+			logInternalError("select TLS certificate", err)
+		}
+		return certificate, err
 	}}
 	go manager.watchServiceLeases(ctx)
 	go gateway.proxyManager().watch(ctx)
@@ -143,6 +147,16 @@ func runDaemon(args []string) error {
 		}
 		if err := start("tcp6", fmt.Sprintf("[::1]:%d", *httpPort), redirect, nil); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: IPv6 HTTP redirect listener unavailable: %v\n", err)
+		}
+	}
+	if serviceMode != "system" {
+		if routerListener, cleanupRouterSocket, supported, err := openUnixRouterSocket(dataDir); err != nil {
+			return fmt.Errorf("open personal router socket: %w", err)
+		} else if supported {
+			routerServer := &http.Server{Handler: gateway, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+			servers = append(servers, routerServer)
+			defer cleanupRouterSocket()
+			go func() { _ = routerServer.Serve(routerListener) }()
 		}
 	}
 	if serviceMode != "system" {

@@ -28,13 +28,13 @@ type persistedState struct {
 }
 
 type Manager struct {
-	mu        sync.RWMutex
-	dataDir   string
-	state     persistedState
-	services  map[string]discoveredService
-	delegates map[string]delegate
-	registry  *serviceRegistry
-	sockets   *unixSocketSource
+	mu            sync.RWMutex
+	dataDir       string
+	state         persistedState
+	services      map[string]discoveredService
+	delegates     map[string]delegate
+	registry      *serviceRegistry
+	directSockets bool
 }
 
 func newManager(dataDir string) (*Manager, error) {
@@ -64,8 +64,8 @@ func newManager(dataDir string) (*Manager, error) {
 	if err := m.loadDelegates(); err != nil {
 		return nil, err
 	}
-	m.sockets = newUnixSocketSource(dataDir)
-	m.registry = newServiceRegistry(manualRouteSource{m}, m.sockets, leasedTCPSource{m})
+	m.directSockets = true
+	m.registry = newServiceRegistry(manualRouteSource{m}, leasedTCPSource{m})
 	return m, nil
 }
 
@@ -86,6 +86,18 @@ func validName(name string) bool {
 			return false
 		}
 		if r == '-' && (i == 0 || i == len(name)-1) {
+			return false
+		}
+	}
+	return true
+}
+
+func validHostnamePrefix(prefix string) bool {
+	if len(prefix) == 0 || len(prefix) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(prefix, ".") {
+		if !validName(label) {
 			return false
 		}
 	}
@@ -158,7 +170,16 @@ func (m *Manager) routes() []Route {
 }
 
 func (m *Manager) route(name string) (Route, bool) {
-	return m.registry.Lookup(name)
+	if route, ok := m.registry.Lookup(name); ok {
+		return route, true
+	}
+	// Unix socket discovery is intentionally direct and on demand. It has no
+	// persistent registry entry; the proxy performs the actual verified dial
+	// only when a request needs the route.
+	if m.directSockets {
+		return socketRoute(m.dataDir, name)
+	}
+	return Route{}, false
 }
 
 func socketDirectory(dataDir string) string {

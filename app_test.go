@@ -76,6 +76,50 @@ func TestLifecycleEndpoints(t *testing.T) {
 	}
 }
 
+func TestControlErrorsDoNotDiscloseValidationDetails(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := controlHandler(manager, "test-token", true, lifecycleControl{})
+	request := httptest.NewRequest(http.MethodPost, "/v1/routes", strings.NewReader(`{"name":"api","upstream":"https://example.com"}`))
+	request.Header.Set("Authorization", "Bearer test-token")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+	if got, want := response.Body.String(), "request could not be completed\n"; got != want {
+		t.Fatalf("response = %q, want generic error", got)
+	}
+}
+
+func TestProxyErrorsDoNotDiscloseUpstreamDetails(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := "http://" + listener.Addr().String()
+	_ = listener.Close()
+	if _, err := manager.add("api", upstream); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "https://api.localhost/", nil)
+	request.Host = "api.localhost"
+	response := httptest.NewRecorder()
+	(&gateway{manager: manager}).ServeHTTP(response, request)
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadGateway)
+	}
+	if got, want := response.Body.String(), "upstream unavailable\n"; got != want {
+		t.Fatalf("response = %q, want generic error", got)
+	}
+}
+
 func TestUnixControlSocket(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix control socket is unavailable on Windows")
@@ -214,6 +258,53 @@ func TestGatewayProxiesDiscoveredSocket(t *testing.T) {
 	}
 }
 
+func TestPersonalRouterSocketUsesPersonalResolver(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("personal router sockets are unavailable on Windows")
+	}
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "personal router")
+	}))
+	defer upstream.Close()
+	if _, err := manager.add("api", upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	listener, cleanup, supported, err := openUnixRouterSocket(manager.dataDir)
+	if err != nil || !supported {
+		t.Fatalf("open router socket: supported=%t err=%v", supported, err)
+	}
+	defer cleanup()
+	server := &http.Server{Handler: &gateway{manager: manager}}
+	go func() { _ = server.Serve(listener) }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+	}()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", routerSocketPath(manager.dataDir))
+	}}
+	client := &http.Client{Transport: transport}
+	request, err := http.NewRequest(http.MethodGet, "http://api.localhost/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Host = "api.localhost"
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	if response.StatusCode != http.StatusOK || string(body) != "personal router" {
+		t.Fatalf("router response = %d %q", response.StatusCode, body)
+	}
+}
+
 func TestTCPServiceDiscoveryLeaseAndManualPrecedence(t *testing.T) {
 	manager, err := newManager(t.TempDir())
 	if err != nil {
@@ -293,7 +384,7 @@ func TestTCPDiscoveryWithdrawsStaleService(t *testing.T) {
 	_ = listener.Close()
 	manager.mu.Lock()
 	service := manager.services["api"]
-	service.CheckedAt = time.Now().Add(-discoveryProbeInterval)
+	service.CheckedAt = time.Now().Add(-serviceProbeInterval)
 	manager.services["api"] = service
 	manager.mu.Unlock()
 	if _, ok := manager.route("api"); ok {
@@ -301,7 +392,7 @@ func TestTCPDiscoveryWithdrawsStaleService(t *testing.T) {
 	}
 }
 
-func TestUnixSocketDiscoveryWithdrawsStaleSocket(t *testing.T) {
+func TestUnixSocketDiscoveryDoesNotCacheRoute(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix socket discovery is unavailable on Windows")
 	}
@@ -317,14 +408,9 @@ func TestUnixSocketDiscoveryWithdrawsStaleSocket(t *testing.T) {
 		t.Fatal("healthy socket was not discoverable")
 	}
 	_ = listener.Close()
-	manager.sockets.mu.Lock()
-	for key, check := range manager.sockets.checks {
-		check.checkedAt = time.Now().Add(-discoveryProbeInterval)
-		manager.sockets.checks[key] = check
-	}
-	manager.sockets.mu.Unlock()
+	_ = os.Remove(filepath.Join(socketDirectory(manager.dataDir), "api.sock"))
 	if _, ok := manager.route("api"); ok {
-		t.Fatal("stale Unix socket remained discoverable")
+		t.Fatal("removed Unix socket remained discoverable")
 	}
 }
 
@@ -414,7 +500,7 @@ func (inconsistentServiceSource) List() []Route {
 
 func TestSystemRouteName(t *testing.T) {
 	got, err := systemRouteNameForUsername("alice", "api")
-	if want := "alice--api"; err != nil || got != want {
+	if want := "api.alice"; err != nil || got != want {
 		t.Fatalf("system route name = %q, %v; want %q, nil", got, err, want)
 	}
 	if _, err := systemRouteNameForUsername("alice", "Invalid"); err == nil {
@@ -638,6 +724,24 @@ func TestCAMintsDistinctCertificatesForEachHost(t *testing.T) {
 	}
 }
 
+func TestCAMintsCertificateForUsernameDelegatedHost(t *testing.T) {
+	ca, err := loadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := ca.certificateFor("api.alice.localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leaf.VerifyHostname("api.alice.localhost"); err != nil {
+		t.Fatalf("delegated hostname was not included in leaf certificate: %v", err)
+	}
+}
+
 func TestCertificateDiagnosticsValidateHealthyChain(t *testing.T) {
 	directory := t.TempDir()
 	ca, err := loadOrCreateCA(directory)
@@ -757,7 +861,7 @@ func TestSystemNamespaceRouteRewritesHost(t *testing.T) {
 	}
 	registry := newSystemServiceRegistry()
 	registry.namespaces["alice"] = systemNamespace{UID: uid, Username: "alice", SocketPath: socketPath}
-	route, ok := registry.Lookup("alice--api")
+	route, ok := registry.Lookup("api.alice")
 	if !ok {
 		t.Fatal("delegated namespace route was not found")
 	}

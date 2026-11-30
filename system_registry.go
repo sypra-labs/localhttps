@@ -53,9 +53,9 @@ func systemRouteNameForUsername(username, name string) (string, error) {
 	if !validName(name) {
 		return "", errors.New("service name must be a lowercase DNS label")
 	}
-	qualified := fmt.Sprintf("%s--%s", username, name)
-	if !validName(qualified) {
-		return "", errors.New("qualified system route name is too long")
+	qualified := fmt.Sprintf("%s.%s", name, username)
+	if !validHostnamePrefix(qualified) {
+		return "", errors.New("qualified system route name is invalid")
 	}
 	return qualified, nil
 }
@@ -78,7 +78,7 @@ func (r *systemServiceRegistry) register(uid uint32, name, socketPath string) (s
 	return service, routeName + ".localhost", nil
 }
 
-// delegateNamespace maps every <username>--<service>.localhost hostname to a
+// delegateNamespace maps every <service>.<username>.localhost hostname to a
 // single user-owned socket. The upstream receives <service>.localhost as Host.
 func (r *systemServiceRegistry) delegateNamespace(uid uint32, socketPath string) (systemNamespace, string, error) {
 	username, err := systemUsername(uid)
@@ -99,7 +99,7 @@ func (r *systemServiceRegistry) delegateNamespace(uid uint32, socketPath string)
 	}
 	r.namespaces[username] = namespace
 	r.mu.Unlock()
-	return namespace, username + "--*.localhost", nil
+	return namespace, "*." + username + ".localhost", nil
 }
 
 func (r *systemServiceRegistry) removeNamespace(uid uint32) error {
@@ -159,11 +159,11 @@ func (r *systemServiceRegistry) Lookup(name string) (Route, bool) {
 		return Route{Name: service.Name, Upstream: upstream, Discovered: true, SocketUID: &uid}, true
 	}
 	for _, namespace := range namespaces {
-		prefix := namespace.Username + "--"
-		if !strings.HasPrefix(name, prefix) {
+		suffix := "." + namespace.Username
+		if !strings.HasSuffix(name, suffix) {
 			continue
 		}
-		serviceName := strings.TrimPrefix(name, prefix)
+		serviceName := strings.TrimSuffix(name, suffix)
 		if !validName(serviceName) || verifySocketOwner(namespace.SocketPath, namespace.UID) != nil {
 			return Route{}, false
 		}
@@ -239,6 +239,7 @@ func (m *Manager) enableSystemRegistry() *systemServiceRegistry {
 	// A system gateway deliberately forwards only peer-authenticated delegated
 	// sockets. Personal manual routes, TCP leases, and per-user discovery are
 	// separate trust domains and never become root gateway routes implicitly.
+	m.directSockets = false
 	m.registry = newServiceRegistry(systemSocketSource{registry})
 	return registry
 }
