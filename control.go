@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func randomToken() (string, error) {
@@ -38,7 +39,13 @@ func ensureToken(dataDir string) (string, error) {
 	return t, nil
 }
 
-func controlHandler(m *Manager, token string) http.Handler {
+type lifecycleControl struct {
+	mode      string
+	namespace string
+	stop      func()
+}
+
+func controlHandler(m *Manager, token string, routesEnabled bool, lifecycle lifecycleControl) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+token {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -46,9 +53,34 @@ func controlHandler(m *Manager, token string) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/routes":
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/lifecycle/status":
+			_ = json.NewEncoder(w).Encode(serviceInfo{Status: "running", Mode: lifecycle.mode, Namespace: lifecycle.namespace})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/lifecycle/stop":
+			w.WriteHeader(http.StatusAccepted)
+			go lifecycle.stop()
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/services":
+			var request struct {
+				Name         string `json:"name"`
+				Upstream     string `json:"upstream"`
+				LeaseSeconds int    `json:"leaseSeconds"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			service, err := m.announceService(request.Name, request.Upstream, time.Duration(request.LeaseSeconds)*time.Second)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(service)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/services/"):
+			m.removeService(strings.TrimPrefix(r.URL.Path, "/v1/services/"))
+			w.WriteHeader(http.StatusNoContent)
+		case routesEnabled && r.Method == http.MethodGet && r.URL.Path == "/v1/routes":
 			_ = json.NewEncoder(w).Encode(m.routes())
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/routes":
+		case routesEnabled && r.Method == http.MethodPost && r.URL.Path == "/v1/routes":
 			var request struct {
 				Name     string `json:"name"`
 				Upstream string `json:"upstream"`
@@ -64,7 +96,7 @@ func controlHandler(m *Manager, token string) http.Handler {
 			}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(route)
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/routes/"):
+		case routesEnabled && r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/routes/"):
 			if err := m.remove(strings.TrimPrefix(r.URL.Path, "/v1/routes/")); err != nil {
 				http.Error(w, err.Error(), http.StatusNotFound)
 				return

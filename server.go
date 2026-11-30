@@ -45,6 +45,10 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	namespace, err := namespaceName()
+	if err != nil {
+		return err
+	}
 	manager, err := newManager(dataDir)
 	if err != nil {
 		return err
@@ -63,7 +67,9 @@ func runServe(args []string) error {
 	}
 	gateway := &gateway{manager: manager, ca: ca, csrf: csrf, dashboardEnabled: runMode != "cli"}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) { return ca.certificateFor(info.ServerName) }}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	ctx, stop := context.WithCancel(signalCtx)
 	defer stop()
 	servers := make([]*http.Server, 0, 5)
 	start := func(network, address string, handler http.Handler, config *tls.Config) error {
@@ -97,11 +103,15 @@ func runServe(args []string) error {
 			fmt.Fprintf(os.Stderr, "warning: IPv6 HTTP redirect listener unavailable: %v\n", err)
 		}
 	}
-	if runMode != "ui" {
-		if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *apiPort), controlHandler(manager, token), nil); err != nil {
-			return fmt.Errorf("listen on control port: %w", err)
-		}
+	// UI-only mode retains only authenticated lifecycle endpoints on the local
+	// control listener. Route-management endpoints remain disabled.
+	if err := start("tcp4", fmt.Sprintf("127.0.0.1:%d", *apiPort), controlHandler(manager, token, runMode != "ui", lifecycleControl{mode: runMode, namespace: namespace, stop: stop}), nil); err != nil {
+		return fmt.Errorf("listen on control port: %w", err)
 	}
+	if err := saveRuntimeState(dataDir, runtimeState{ControlPort: *apiPort}); err != nil {
+		return fmt.Errorf("save runtime state: %w", err)
+	}
+	defer func() { _ = removeRuntimeState(dataDir) }()
 	if runMode == "cli" {
 		fmt.Printf("%s is running in CLI mode. Data: %s\n", productName, dataDir)
 	} else {

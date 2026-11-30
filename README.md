@@ -25,6 +25,12 @@ app.localhost  ->  HTTP 308 redirect  ->  https://app.localhost  ->  LocalHTTPS 
 
 By default, LocalHTTPS binds loopback port 80 and permanently redirects `*.localhost` HTTP requests to HTTPS on port 443. After a route is configured, typing `app.localhost` in a browser reliably opens `https://app.localhost` without relying on browser HTTPS-first settings.
 
+### Built-in CA and TLS termination
+
+LocalHTTPS creates one private root CA per user installation and keeps its key in the local configuration directory. TLS is terminated by LocalHTTPS on the loopback HTTPS listener; the proxied connection to the configured loopback upstream stays HTTP or HTTPS exactly as configured.
+
+Leaf certificates are not shared wildcard certificates. When a browser first requests `app.localhost` through TLS/SNI, LocalHTTPS mints an exact certificate for that host, serves the leaf plus its local CA chain, and caches it locally for up to 30 days. The root CA must be trusted once on the development machine with `localhttps trust` before browsers will accept those on-demand certificates.
+
 ## Install from GitHub
 
 Prerequisite: Go 1.24 or newer.
@@ -75,13 +81,23 @@ Start the gateway in the mode that suits the installation environment:
 | CLI only | `localhttps serve --mode cli` | Terminals, headless systems, or teams that manage routes with scripts. |
 | UI only | `localhttps serve --mode ui` | Developers who only want the browser dashboard. |
 
-CLI-only mode does not expose the dashboard. UI-only mode does not start the local control API, so route changes are made through the dashboard. Both mode enables all interfaces.
+CLI-only mode does not expose the dashboard. UI-only mode disables CLI route-management endpoints, while retaining a private authenticated loopback lifecycle endpoint for `start`, `status`, and `stop`. Both mode enables all interfaces.
 
 ### Start the gateway
 
 ```sh
 localhttps serve
 ```
+
+To manage it as a background local service instead, use:
+
+```sh
+localhttps start
+localhttps status
+localhttps stop
+```
+
+`start` launches the same gateway in the background and writes its output to `localhttps.log` in LocalHTTPS's per-user configuration directory. `stop` asks the running gateway to shut down gracefully through its authenticated loopback control endpoint. These commands manage LocalHTTPS itself; they never start or stop your application processes.
 
 The default URL is `https://localhttps.localhost`. The default HTTPS port is `443`.
 
@@ -133,13 +149,62 @@ Open `https://test.localhost` in a browser. With the no-admin `--port 8443` opti
 
 The same actions are available from the basic dashboard at `https://localhttps.localhost` when running in UI or both mode.
 
+### Unix-domain socket upstreams
+
+On macOS and Linux, an HTTP service listening on a Unix-domain socket can be exposed directly:
+
+```sh
+localhttps expose api --to http+unix:///absolute/path/to/api.sock
+```
+
+LocalHTTPS terminates browser TLS, then sends HTTP over the specified Unix socket. Socket paths must be absolute. This upstream type is unavailable on Windows; use a loopback TCP URL there.
+
+### Automatic socket discovery
+
+Unix services can self-register without creating a manual route. LocalHTTPS lazily maps a socket named `<app-name>.sock` in its private socket directory to `https://<app-name>.localhost`.
+
+```sh
+localhttps socket-dir
+# Example output: /home/you/.config/localhttps/sockets
+```
+
+Have the application bind its HTTP server to the returned directory using the required name, for example `api.sock`. LocalHTTPS then discovers it on the first request to `https://api.localhost` and forwards HTTP over the socket. Socket routes also appear in the dashboard and `localhttps list` as socket discovery routes.
+
+The directory is private to the current user. A manually configured CLI or dashboard route always takes precedence over a discovered socket with the same name. macOS and Linux support this mechanism natively. On Windows, use the equivalent loopback TCP pattern (`http://127.0.0.1:<port>`) with either the manual route flow or the TCP discovery registry below; Windows named pipes are not HTTP sockets and require an application-specific adapter.
+
+### Automatic loopback TCP discovery
+
+Loopback TCP is supported on Windows, macOS, and Linux. TCP ports do not carry a hostname, so a service self-registers through LocalHTTPS's authenticated local registry with a short lease:
+
+```sh
+localhttps announce api --to http://127.0.0.1:3000 --lease 30s --keepalive
+```
+
+`--keepalive` renews the service lease until interrupted. An app can implement the same authenticated `POST /v1/services` heartbeat itself using the per-user LocalHTTPS control token; it sends `name`, `upstream`, and `leaseSeconds`. If heartbeats stop, the mapping automatically expires. This avoids port scanning and lets the daemon know the intended hostname. Manual CLI/dashboard routes win over both TCP and socket discoveries.
+
+## Namespaces and multiple users
+
+LocalHTTPS data is already separated by operating-system user. To create an additional isolated namespace for the same user, set `LOCALHTTPS_NAMESPACE` to a lowercase DNS label before running LocalHTTPS and its client commands:
+
+```sh
+LOCALHTTPS_NAMESPACE=team-a localhttps start
+LOCALHTTPS_NAMESPACE=team-a localhttps socket-dir
+```
+
+Each namespace has its own CA, control token, socket directory, route store, and discovery registry. If multiple namespaces run at the same time, give each service distinct HTTPS, HTTP, and control ports with `localhttps start --port ... --http-port ... --control-port ...`.
+
 ## CLI
 
 ```text
 localhttps serve [--port 443] [--http-port 80] [--mode cli|ui] [--control-port 49543]
+localhttps start [serve options]
+localhttps stop
+localhttps status
 localhttps expose <name> --to http://127.0.0.1:8081
+localhttps announce <name> --to http://127.0.0.1:3000 [--lease 30s] [--keepalive]
 localhttps list
 localhttps remove <name>
+localhttps socket-dir
 localhttps trust
 localhttps trust-guide
 ```
@@ -151,6 +216,9 @@ Route names must be lowercase DNS labels, such as `test`, `api`, or `my-app`. `l
 - The HTTPS listener binds only to `127.0.0.1` and `::1`.
 - The control API binds only to `127.0.0.1` and requires a locally stored bearer token.
 - Upstreams must be loopback URLs; LAN and public addresses are rejected.
+- On Unix, `http+unix:///absolute/path.sock` upstreams are supported in addition to loopback TCP URLs.
+- On Unix, `<name>.sock` files in LocalHTTPS's private socket directory are lazily discovered as `<name>.localhost` routes.
+- TCP discovery requires an authenticated, lease-based self-registration; arbitrary listening ports are never scanned.
 - The local CA has a unique root per installation. Leaf certificates last 30 days and renew automatically.
 - This is a development tool, not an internet-facing reverse proxy.
 

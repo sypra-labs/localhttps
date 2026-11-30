@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -61,7 +63,18 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid configured upstream", http.StatusBadGateway)
 		return
 	}
+	transport := http.DefaultTransport
+	if target.Scheme == "http+unix" {
+		socketPath := target.Path
+		target = &url.URL{Scheme: "http", Host: "localhost"}
+		unixTransport := http.DefaultTransport.(*http.Transport).Clone()
+		unixTransport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+		}
+		transport = unixTransport
+	}
 	proxy := &httputil.ReverseProxy{
+		Transport: transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Host = pr.In.Host

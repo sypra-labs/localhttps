@@ -52,6 +52,10 @@ func routeRows(routes []Route, csrf string) string {
 	}
 	var b strings.Builder
 	for _, r := range routes {
+		if r.Discovered {
+			fmt.Fprintf(&b, `<tr><td><a href="https://%s.localhost">%s.localhost</a></td><td>%s <span class="muted">(service discovery)</span></td><td></td></tr>`, htmlEscape(r.Name), htmlEscape(r.Name), htmlEscape(r.Upstream))
+			continue
+		}
 		fmt.Fprintf(&b, `<tr><td><a href="https://%s.localhost">%s.localhost</a></td><td>%s</td><td><form method="post" action="/routes/remove"><input type="hidden" name="csrf" value="%s"><input type="hidden" name="name" value="%s"><button>Remove</button></form></td></tr>`, htmlEscape(r.Name), htmlEscape(r.Name), htmlEscape(r.Upstream), htmlEscape(csrf), htmlEscape(r.Name))
 	}
 	return b.String()

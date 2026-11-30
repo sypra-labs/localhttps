@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -19,7 +20,11 @@ func dataDirectory() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "localhttps"), nil
+	namespace, err := namespaceName()
+	if err != nil {
+		return "", err
+	}
+	return dataDirectoryFor(dir, namespace), nil
 }
 
 func controlRequest(method, path string, body io.Reader) (*http.Response, error) {
@@ -31,7 +36,7 @@ func controlRequest(method, path string, body io.Reader) (*http.Response, error)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", controlPort, path), body)
+	req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", controlPortForData(dataDir), path), body)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +113,81 @@ func cliRemove(args []string) error {
 	return nil
 }
 
+func cliAnnounce(args []string) error {
+	fs := flag.NewFlagSet("announce", flag.ContinueOnError)
+	upstream := fs.String("to", "", "loopback TCP upstream URL")
+	lease := fs.Duration("lease", defaultServiceLease, "service lease duration (1s to 5m)")
+	keepalive := fs.Bool("keepalive", false, "renew the lease until interrupted")
+	if len(args) == 0 {
+		return errors.New("usage: localhttps announce <name> --to http://127.0.0.1:3000 [--lease 30s] [--keepalive]")
+	}
+	name := args[0]
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *upstream == "" {
+		return errors.New("usage: localhttps announce <name> --to http://127.0.0.1:3000 [--lease 30s] [--keepalive]")
+	}
+	announce := func() error {
+		return announceService(name, *upstream, *lease)
+	}
+	if err := announce(); err != nil {
+		return err
+	}
+	fmt.Printf("https://%s.localhost announced for %s\n", name, lease.String())
+	if !*keepalive {
+		return nil
+	}
+	interval := *lease / 2
+	if interval < time.Second {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for range ticker.C {
+		if err := announce(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func announceService(name, upstream string, lease time.Duration) error {
+	body, err := json.Marshal(map[string]any{"name": name, "upstream": upstream, "leaseSeconds": int(lease.Seconds())})
+	if err != nil {
+		return err
+	}
+	resp, err := controlRequest(http.MethodPost, "/v1/services", strings.NewReader(string(body)))
+	if err != nil {
+		return fmt.Errorf("could not reach LocalHTTPS; start it with 'localhttps serve': %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		message, _ := io.ReadAll(resp.Body)
+		return errors.New(strings.TrimSpace(string(message)))
+	}
+	return nil
+}
+
+func cliSocketDir(args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: localhttps socket-dir")
+	}
+	if runtime.GOOS == "windows" {
+		return errors.New("automatic Unix-socket discovery is unavailable on Windows; use a manual loopback TCP route")
+	}
+	dataDir, err := dataDirectory()
+	if err != nil {
+		return err
+	}
+	directory := socketDirectory(dataDir)
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return err
+	}
+	fmt.Println(directory)
+	return nil
+}
+
 func printGuide() error {
 	dir, err := dataDirectory()
 	if err != nil {
@@ -137,9 +217,14 @@ func printUsage() {
 
 Usage:
   localhttps serve [--port 443] [--http-port 80] [--mode cli|ui] [--control-port 49543]
+  localhttps start [serve options]
+  localhttps stop
+  localhttps status
   localhttps expose <name> --to http://127.0.0.1:8081
+  localhttps announce <name> --to http://127.0.0.1:3000 [--lease 30s] [--keepalive]
   localhttps list
   localhttps remove <name>
+  localhttps socket-dir
   localhttps trust
   localhttps trust-guide
 

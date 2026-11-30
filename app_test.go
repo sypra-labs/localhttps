@@ -8,6 +8,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -34,6 +38,198 @@ func TestValidateUpstream(t *testing.T) {
 			t.Fatalf("expected %q to be rejected", raw)
 		}
 	}
+	if runtime.GOOS == "windows" {
+		if _, err := validateUpstream("http+unix:///tmp/localhttps.sock"); err == nil {
+			t.Fatal("expected a Unix-socket upstream to be rejected on Windows")
+		}
+	} else if _, err := validateUpstream("http+unix:///tmp/localhttps.sock"); err != nil {
+		t.Fatalf("expected an absolute Unix-socket upstream to be valid: %v", err)
+	}
+}
+
+func TestLifecycleEndpoints(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	handler := controlHandler(manager, "test-token", false, lifecycleControl{mode: "ui", stop: func() { close(stopped) }})
+	status := httptest.NewRecorder()
+	statusRequest := httptest.NewRequest(http.MethodGet, "/v1/lifecycle/status", nil)
+	statusRequest.Header.Set("Authorization", "Bearer test-token")
+	handler.ServeHTTP(status, statusRequest)
+	if status.Code != http.StatusOK {
+		t.Fatalf("status code = %d, want %d", status.Code, http.StatusOK)
+	}
+	stop := httptest.NewRecorder()
+	stopRequest := httptest.NewRequest(http.MethodPost, "/v1/lifecycle/stop", nil)
+	stopRequest.Header.Set("Authorization", "Bearer test-token")
+	handler.ServeHTTP(stop, stopRequest)
+	if stop.Code != http.StatusAccepted {
+		t.Fatalf("stop code = %d, want %d", stop.Code, http.StatusAccepted)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("lifecycle stop was not called")
+	}
+}
+
+func TestSocketDiscovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix-domain sockets are not used for discovery on Windows")
+	}
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	socketPath := filepath.Join(socketDirectory(manager.dataDir), "api.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	route, ok := manager.route("api")
+	if !ok || !route.Discovered {
+		t.Fatalf("route = %#v, found = %t", route, ok)
+	}
+	if want := "http+unix://" + socketPath; route.Upstream != want {
+		t.Fatalf("upstream = %q, want %q", route.Upstream, want)
+	}
+}
+
+func TestGatewayProxiesDiscoveredSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix-domain sockets are not used for discovery on Windows")
+	}
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := loadOrCreateCA(manager.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socketPath := filepath.Join(socketDirectory(manager.dataDir), "api.sock")
+	upstreamListener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "socket proxied")
+	})}
+	go func() { _ = upstream.Serve(upstreamListener) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = upstream.Shutdown(ctx)
+	})
+
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return ca.certificateFor(info.ServerName)
+	}}
+	tlsListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayServer := &http.Server{Handler: &gateway{manager: manager, ca: ca, csrf: "test", dashboardEnabled: true}, TLSConfig: tlsConfig}
+	go func() { _ = gatewayServer.Serve(tls.NewListener(tlsListener, tlsConfig)) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = gatewayServer.Shutdown(ctx)
+	})
+
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.cert)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, tlsListener.Addr().String())
+	}}}
+	response, err := client.Get("https://api.localhost/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	if got, want := string(body), "socket proxied"; got != want {
+		t.Fatalf("response = %q, want %q", got, want)
+	}
+}
+
+func TestTCPServiceDiscoveryLeaseAndManualPrecedence(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.announceService("api", "http://127.0.0.1:3000", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	route, ok := manager.route("api")
+	if !ok || !route.Discovered || route.Upstream != "http://127.0.0.1:3000" {
+		t.Fatalf("discovered route = %#v, found = %t", route, ok)
+	}
+	if _, err := manager.add("api", "http://127.0.0.1:3001"); err != nil {
+		t.Fatal(err)
+	}
+	route, ok = manager.route("api")
+	if !ok || route.Discovered || route.Upstream != "http://127.0.0.1:3001" {
+		t.Fatalf("manual route did not take precedence: %#v", route)
+	}
+	if err := manager.remove("api"); err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.Lock()
+	service := manager.services["api"]
+	service.ExpiresAt = time.Now().Add(-time.Second)
+	manager.services["api"] = service
+	manager.mu.Unlock()
+	if _, ok := manager.route("api"); ok {
+		t.Fatal("expired service should not remain discoverable")
+	}
+}
+
+func TestTCPServiceAnnouncementEndpoint(t *testing.T) {
+	manager, err := newManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := controlHandler(manager, "test-token", false, lifecycleControl{mode: "ui", namespace: "default", stop: func() {}})
+	request := httptest.NewRequest(http.MethodPost, "/v1/services", strings.NewReader(`{"name":"api","upstream":"http://127.0.0.1:3000","leaseSeconds":30}`))
+	request.Header.Set("Authorization", "Bearer test-token")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("announce status = %d, want %d: %s", response.Code, http.StatusCreated, response.Body.String())
+	}
+	if route, ok := manager.route("api"); !ok || !route.Discovered {
+		t.Fatalf("announced route = %#v, found = %t", route, ok)
+	}
+}
+
+func TestNamespaceDirectoriesAreIsolated(t *testing.T) {
+	base := t.TempDir()
+	if got, want := dataDirectoryFor(base, "default"), filepath.Join(base, "localhttps"); got != want {
+		t.Fatalf("default directory = %q, want %q", got, want)
+	}
+	if got, want := dataDirectoryFor(base, "team-a"), filepath.Join(base, "localhttps", "namespaces", "team-a"); got != want {
+		t.Fatalf("named directory = %q, want %q", got, want)
+	}
+}
+
+func TestRuntimeStateStoresControlPort(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := saveRuntimeState(dataDir, runtimeState{ControlPort: 49544}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := controlPortForData(dataDir), 49544; got != want {
+		t.Fatalf("control port = %d, want %d", got, want)
+	}
+	if err := removeRuntimeState(dataDir); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := controlPortForData(dataDir), controlPort; got != want {
+		t.Fatalf("fallback control port = %d, want %d", got, want)
+	}
 }
 
 func TestValidName(t *testing.T) {
@@ -46,6 +242,38 @@ func TestValidName(t *testing.T) {
 		if validName(name) {
 			t.Fatalf("expected %q to be invalid", name)
 		}
+	}
+}
+
+func TestCAMintsDistinctCertificatesForEachHost(t *testing.T) {
+	ca, err := loadOrCreateCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := ca.certificateFor("first.localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ca.certificateFor("second.localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCert, err := x509.ParseCertificate(first.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondCert, err := x509.ParseCertificate(second.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := firstCert.DNSNames, []string{"first.localhost"}; !slices.Equal(got, want) {
+		t.Fatalf("first certificate names = %v, want %v", got, want)
+	}
+	if got, want := secondCert.DNSNames, []string{"second.localhost"}; !slices.Equal(got, want) {
+		t.Fatalf("second certificate names = %v, want %v", got, want)
+	}
+	if firstCert.SerialNumber.Cmp(secondCert.SerialNumber) == 0 {
+		t.Fatal("different hosts received the same leaf certificate")
 	}
 }
 

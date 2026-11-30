@@ -14,12 +14,22 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = runServe(os.Args[2:])
+	case "start":
+		err = cliStart(os.Args[2:])
+	case "stop":
+		err = cliStop(os.Args[2:])
+	case "status":
+		err = cliStatus(os.Args[2:])
 	case "expose":
 		err = cliExpose(os.Args[2:])
+	case "announce":
+		err = cliAnnounce(os.Args[2:])
 	case "list":
 		err = cliList()
 	case "remove":
 		err = cliRemove(os.Args[2:])
+	case "socket-dir":
+		err = cliSocketDir(os.Args[2:])
 	case "trust-guide":
 		err = printGuide()
 	case "trust":

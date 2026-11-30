@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -15,9 +16,10 @@ import (
 )
 
 type Route struct {
-	Name      string    `json:"name"`
-	Upstream  string    `json:"upstream"`
-	CreatedAt time.Time `json:"createdAt"`
+	Name       string    `json:"name"`
+	Upstream   string    `json:"upstream"`
+	CreatedAt  time.Time `json:"createdAt"`
+	Discovered bool      `json:"-"`
 }
 
 type persistedState struct {
@@ -25,16 +27,22 @@ type persistedState struct {
 }
 
 type Manager struct {
-	mu      sync.RWMutex
-	dataDir string
-	state   persistedState
+	mu       sync.RWMutex
+	dataDir  string
+	state    persistedState
+	services map[string]discoveredService
 }
 
 func newManager(dataDir string) (*Manager, error) {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, err
 	}
-	m := &Manager{dataDir: dataDir, state: persistedState{Routes: map[string]Route{}}}
+	m := &Manager{dataDir: dataDir, state: persistedState{Routes: map[string]Route{}}, services: map[string]discoveredService{}}
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(socketDirectory(dataDir), 0700); err != nil {
+			return nil, err
+		}
+	}
 	b, err := os.ReadFile(filepath.Join(dataDir, "routes.json"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -79,7 +87,19 @@ func validName(name string) bool {
 
 func validateUpstream(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" {
+		return nil, errors.New("upstream must be an http://, https://, or http+unix:///absolute/path.sock URL")
+	}
+	if u.Scheme == "http+unix" {
+		if runtime.GOOS == "windows" {
+			return nil, errors.New("http+unix upstreams are not supported on Windows")
+		}
+		if u.Host != "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || !filepath.IsAbs(u.Path) {
+			return nil, errors.New("http+unix upstream must use http+unix:///absolute/path.sock without host, query, credentials, or fragment")
+		}
+		return u, nil
+	}
+	if u.Host == "" {
 		return nil, errors.New("upstream must be a complete http:// or https:// URL")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" || u.User != nil || u.Fragment != "" {
@@ -128,10 +148,23 @@ func (m *Manager) remove(name string) error {
 
 func (m *Manager) routes() []Route {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	routes := make([]Route, 0, len(m.state.Routes))
+	known := make(map[string]bool, len(m.state.Routes))
 	for _, r := range m.state.Routes {
 		routes = append(routes, r)
+		known[r.Name] = true
+	}
+	m.mu.RUnlock()
+	for _, route := range socketRoutes(m.dataDir) {
+		if !known[route.Name] {
+			routes = append(routes, route)
+			known[route.Name] = true
+		}
+	}
+	for _, route := range m.serviceRoutes() {
+		if !known[route.Name] {
+			routes = append(routes, route)
+		}
 	}
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Name < routes[j].Name })
 	return routes
@@ -139,7 +172,51 @@ func (m *Manager) routes() []Route {
 
 func (m *Manager) route(name string) (Route, bool) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	r, ok := m.state.Routes[name]
-	return r, ok
+	m.mu.RUnlock()
+	if ok {
+		return r, true
+	}
+	if r, ok := socketRoute(m.dataDir, name); ok {
+		return r, true
+	}
+	return m.serviceRoute(name)
+}
+
+func socketDirectory(dataDir string) string {
+	return filepath.Join(dataDir, "sockets")
+}
+
+func socketRoute(dataDir, name string) (Route, bool) {
+	if runtime.GOOS == "windows" || !validName(name) {
+		return Route{}, false
+	}
+	path := filepath.Join(socketDirectory(dataDir), name+".sock")
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return Route{}, false
+	}
+	upstream := (&url.URL{Scheme: "http+unix", Path: path}).String()
+	return Route{Name: name, Upstream: upstream, Discovered: true}, true
+}
+
+func socketRoutes(dataDir string) []Route {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	entries, err := os.ReadDir(socketDirectory(dataDir))
+	if err != nil {
+		return nil
+	}
+	routes := make([]Route, 0)
+	for _, entry := range entries {
+		name := strings.TrimSuffix(entry.Name(), ".sock")
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sock") {
+			continue
+		}
+		if route, ok := socketRoute(dataDir, name); ok {
+			routes = append(routes, route)
+		}
+	}
+	return routes
 }
