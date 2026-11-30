@@ -195,6 +195,8 @@ LOCALHTTPS_NAMESPACE=team-a localhttps socket-dir
 
 Each namespace has its own constrained intermediate CA, control token, socket directory, route store, and discovery registry; the per-user root CA stays the common trust anchor. If multiple namespaces run at the same time, give each service distinct HTTPS, HTTP, and control ports with `localhttps start --port ... --http-port ... --control-port ...`.
 
+Namespaces are per-user data isolation, not OS-identity routing. Loopback ports and `app.localhost` are machine-global, so one standard-port daemon should own a hostname at a time. A true system-wide multi-user daemon needs OS-native peer authentication (Unix peer credentials and Windows named-pipe ACLs) plus an explicit user-qualified hostname policy; LocalHTTPS does not claim that model yet.
+
 ### Delegating route management
 
 The namespace owner can create a revocable, route-management delegate token:
@@ -214,6 +216,8 @@ localhttps expose api --to http://127.0.0.1:3000
 Delegate tokens can list, add, remove, and announce routes in that namespace. They cannot trust certificates, stop the daemon, create further delegates, or access CA private keys. Owners can inspect and revoke access with `localhttps delegate list` and `localhttps delegate revoke teammate`.
 
 Delegated manual route management requires a daemon running in the default `both` or explicit `cli` mode. Leased TCP announcements work in every mode because their local registry endpoint remains authenticated and available.
+
+Delegation is capability-token based, not an assertion of the caller's operating-system identity. Keep tokens in each delegate's private credential store and revoke them immediately if exposed.
 
 ## CLI
 
@@ -241,6 +245,7 @@ Route names must be lowercase DNS labels, such as `test`, `api`, or `my-app`. `l
 - Upstreams must be loopback URLs; LAN and public addresses are rejected.
 - On Unix, `http+unix:///absolute/path.sock` upstreams are supported in addition to loopback TCP URLs.
 - On Unix, `<name>.sock` files in LocalHTTPS's private socket directory are lazily discovered as `<name>.localhost` routes.
+- The Unix socket directory is owner-only (`0700`); discovered sockets must be real socket files owned by the current user.
 - TCP discovery requires an authenticated, lease-based self-registration; arbitrary listening ports are never scanned.
 - Delegates receive revocable route-management tokens; CA keys and lifecycle controls remain owner-only.
 - The local CA has a unique root per installation. Leaf certificates last 30 days and renew automatically.

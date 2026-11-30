@@ -261,7 +261,7 @@ func cliSocketDir(args []string) error {
 		return err
 	}
 	directory := socketDirectory(dataDir)
-	if err := os.MkdirAll(directory, 0700); err != nil {
+	if err := ensureSocketDirectory(directory); err != nil {
 		return err
 	}
 	fmt.Println(directory)

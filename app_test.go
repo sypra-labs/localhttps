@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -95,6 +96,23 @@ func TestSocketDiscovery(t *testing.T) {
 	}
 	if want := "http+unix://" + socketPath; route.Upstream != want {
 		t.Fatalf("upstream = %q, want %q", route.Upstream, want)
+	}
+}
+
+func TestSocketDirectorySecurity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket directory checks are platform-specific")
+	}
+	directory := filepath.Join(t.TempDir(), "sockets")
+	if err := ensureSocketDirectory(directory); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		t.Fatalf("socket directory permissions = %o, want owner-only", info.Mode().Perm())
 	}
 }
 

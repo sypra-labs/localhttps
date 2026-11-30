@@ -40,7 +40,7 @@ func newManager(dataDir string) (*Manager, error) {
 	}
 	m := &Manager{dataDir: dataDir, state: persistedState{Routes: map[string]Route{}}, services: map[string]discoveredService{}, delegates: map[string]delegate{}}
 	if runtime.GOOS != "windows" {
-		if err := os.MkdirAll(socketDirectory(dataDir), 0700); err != nil {
+		if err := ensureSocketDirectory(socketDirectory(dataDir)); err != nil {
 			return nil, err
 		}
 	}
@@ -197,7 +197,7 @@ func socketRoute(dataDir, name string) (Route, bool) {
 	}
 	path := filepath.Join(socketDirectory(dataDir), name+".sock")
 	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSocket == 0 {
+	if err != nil || info.Mode()&os.ModeSocket == 0 || !socketOwnedByCurrentUser(info) {
 		return Route{}, false
 	}
 	upstream := (&url.URL{Scheme: "http+unix", Path: path}).String()
